@@ -15,6 +15,12 @@ Programa para Windows que graba tus mejores momentos mientras juegas. Hecho en R
 
 Los clips se guardan en `Vídeos\Mis clips`. Todo se queda en tu PC: el programa no se conecta a internet.
 
+## Descarga
+
+Baja `GTT-RECORDING-1.0.0.exe` desde [Releases](https://github.com/VASKERVILLE777/gtt-recording/releases/latest) y ábrelo. No hay que instalar nada.
+
+Como el programa es nuevo y no está firmado, Windows puede mostrar «Windows protegió su PC». Si lo has bajado de aquí, pulsa **Más información** y **Ejecutar de todas formas**.
+
 ## Qué necesita
 
 - Windows 11 (64 bits). En Windows 10 no está probado.
