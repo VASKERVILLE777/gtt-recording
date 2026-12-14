@@ -1,7 +1,7 @@
 //! Captura del micrófono y del sonido del PC con WASAPI.
 use crate::config::SIN_MIC;
 use crate::motor::{Estado, Fuente, HZ, SEG, Trozo, bloquear};
-use crate::sistema::{ahora, id_dispositivo, iniciar_com};
+use crate::sistema::{ahora, id_dispositivo, iniciar_com, mic_recomendado, microfonos};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -25,22 +25,39 @@ pub fn hilo(est: Arc<Estado>, es_pc: bool) {
             }
             continue;
         }
-        if let Err(e) = capturar(&est, fuente, es_pc, &cfg.mic, generacion) {
+        if let Err(e) = capturar(&est, fuente, es_pc, &cfg.mic, &cfg.mic_nombre, generacion) {
             *bloquear(&fuente.error) = e.message();
             std::thread::sleep(Duration::from_secs(1)); // p. ej. se desconectó: se reintenta
         }
     }
 }
 
-fn capturar(est: &Estado, fuente: &Fuente, es_pc: bool, mic: &str, generacion: u64) -> Result<()> {
+/// El micrófono elegido si está conectado. Si no, el que lo sustituye mientras vuelve:
+/// uno con el mismo nombre, o el recomendado. Devuelve también si es un sustituto.
+fn buscar_mic(lista: &IMMDeviceEnumerator, mic: &str, nombre: &str) -> Result<(IMMDevice, bool)> {
+    unsafe {
+        if let Ok(d) = lista.GetDevice(&HSTRING::from(mic))
+            && d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE)
+        {
+            return Ok((d, false));
+        }
+        let mics = microfonos();
+        let otro = mics.iter().find(|m| !nombre.is_empty() && m.nombre == nombre).map(|m| m.id.clone());
+        let otro = otro.unwrap_or_else(mic_recomendado);
+        let d = if otro.is_empty() { lista.GetDefaultAudioEndpoint(eCapture, eConsole)? } else { lista.GetDevice(&HSTRING::from(otro))? };
+        Ok((d, true))
+    }
+}
+
+fn capturar(est: &Estado, fuente: &Fuente, es_pc: bool, mic: &str, mic_nombre: &str, generacion: u64) -> Result<()> {
     unsafe {
         let lista: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let flujo = if es_pc { eRender } else { eCapture };
         let predeterminado = es_pc || mic.is_empty();
-        let disp = if predeterminado {
-            lista.GetDefaultAudioEndpoint(flujo, eConsole)?
+        let (disp, sustituto) = if predeterminado {
+            (lista.GetDefaultAudioEndpoint(flujo, eConsole)?, false)
         } else {
-            lista.GetDevice(&HSTRING::from(mic))?
+            buscar_mic(&lista, mic, mic_nombre)?
         };
         let id = id_dispositivo(&disp)?;
 
@@ -101,9 +118,15 @@ fn capturar(est: &Estado, fuente: &Fuente, es_pc: bool, mic: &str, generacion: u
             }
             fuente.nivel.store(nivel.to_bits(), Relaxed);
             // Si cambias de altavoces o de micrófono predeterminado, se pasa al nuevo.
-            if predeterminado && revision.elapsed() > Duration::from_secs(1) {
+            if (predeterminado || sustituto) && revision.elapsed() > Duration::from_secs(1) {
                 revision = Instant::now();
-                if id_dispositivo(&lista.GetDefaultAudioEndpoint(flujo, eConsole)?)? != id {
+                let cambio = if predeterminado {
+                    id_dispositivo(&lista.GetDefaultAudioEndpoint(flujo, eConsole)?)? != id
+                } else {
+                    // Si el micrófono elegido vuelve a estar conectado, se pasa a él.
+                    lista.GetDevice(&HSTRING::from(mic)).is_ok_and(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE))
+                };
+                if cambio {
                     break;
                 }
             }

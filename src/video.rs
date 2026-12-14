@@ -4,6 +4,7 @@ use crate::motor::{Estado, Formato, Paquete, SEG, bloquear};
 use crate::sistema::{self, ahora, iniciar_com};
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 use windows::Foundation::TimeSpan;
@@ -397,6 +398,35 @@ impl Drop for Captura {
     }
 }
 
+/// Comprueba cada segundo que la pantalla que se graba sigue igual.
+struct Vigia {
+    cambio: Arc<AtomicBool>,
+    fin: Arc<AtomicBool>,
+}
+impl Vigia {
+    fn nuevo(id: String, handle: isize, tam: (u32, u32)) -> Vigia {
+        let (cambio, fin) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (c, f) = (cambio.clone(), fin.clone());
+        std::thread::spawn(move || {
+            while !f.load(Relaxed) {
+                std::thread::sleep(Duration::from_secs(1));
+                let igual = sistema::monitor(&id)
+                    .is_some_and(|m| m.handle == handle && sistema::resolucion(&m.id).is_none_or(|r| r == tam));
+                if !igual {
+                    c.store(true, Relaxed);
+                    return;
+                }
+            }
+        });
+        Vigia { cambio, fin }
+    }
+}
+impl Drop for Vigia {
+    fn drop(&mut self) {
+        self.fin.store(true, Relaxed);
+    }
+}
+
 fn capturar(est: &Estado, cfg: &Config, generacion: u64) -> Result<()> {
     unsafe {
         let mon = sistema::monitor(&cfg.monitor).ok_or_else(|| error("No encuentro ninguna pantalla"))?;
@@ -462,7 +492,13 @@ fn capturar(est: &Estado, cfg: &Config, generacion: u64) -> Result<()> {
         let paso = SEG / f.fps as i64;
         let inicio = ahora();
         let (mut n, mut hay_imagen) = (0i64, false);
+        // Si la pantalla se desconecta, vuelve o cambia de resolución, se empieza de nuevo con la actual.
+        // Se vigila en otro hilo porque preguntarlo a Windows tarda y daría tirones al vídeo.
+        let vigia = Vigia::nuevo(cfg.monitor.clone(), mon.handle, (tam.Width as u32, tam.Height as u32));
         while est.gen_video.load(Relaxed) == generacion && !est.salir.load(Relaxed) {
+            if vigia.cambio.load(Relaxed) {
+                return Err(error("La pantalla cambió; reiniciando la captura"));
+            }
             cod.atender(|mut p| {
                 p.t += inicio;
                 p.dur = paso;

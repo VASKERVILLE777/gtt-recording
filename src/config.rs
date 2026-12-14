@@ -16,6 +16,7 @@ pub struct Config {
     pub alto: u32,   // 0 = resolución original
     pub mbps: u32,   // calidad del vídeo
     pub mic: String, // id del micrófono; vacío = predeterminado
+    pub mic_nombre: String, // para volver a encontrarlo si Windows le cambia el id
     pub grabar_pc: bool,
     pub vol_mic: f32,
     pub vol_pc: f32,
@@ -36,6 +37,7 @@ impl Default for Config {
             alto: 0,
             mbps: 20,
             mic: crate::sistema::mic_recomendado(),
+            mic_nombre: String::new(),
             grabar_pc: true,
             vol_mic: 1.0,
             vol_pc: 1.0,

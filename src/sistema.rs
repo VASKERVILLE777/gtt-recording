@@ -104,6 +104,14 @@ pub fn monitor(id: &str) -> Option<Monitor> {
     v.iter().find(|m| m.id == id).or_else(|| v.iter().find(|m| m.principal)).or(v.first()).cloned()
 }
 
+/// Resolución real (en píxeles físicos, sin la escala de Windows) del monitor `id`, p. ej. «\\.\DISPLAY1».
+pub fn resolucion(id: &str) -> Option<(u32, u32)> {
+    let mut m = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe { EnumDisplaySettingsW(&HSTRING::from(id), ENUM_CURRENT_SETTINGS, &mut m) }
+        .as_bool()
+        .then_some((m.dmPelsWidth, m.dmPelsHeight))
+}
+
 pub struct Microfono {
     pub id: String,
     pub nombre: String,

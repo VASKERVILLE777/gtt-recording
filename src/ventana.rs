@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,6 +31,7 @@ struct Ventana {
     cfg: Config,
     monitores: Vec<Monitor>,
     mics: Vec<Microfono>,
+    revisado: Instant, // última vez que se buscaron pantallas y micrófonos nuevos
     clips: Lista,
     miniaturas: HashMap<PathBuf, TextureHandle>,
     elegido: Option<PathBuf>, // el clip que se copia con Ctrl+C
@@ -60,6 +61,7 @@ pub fn abrir(est: Arc<Estado>) {
                 miniaturas: HashMap::new(),
                 elegido: None,
                 editor: None,
+                revisado: Instant::now(),
             };
             v.releer();
             Ok(Box::new(v))
@@ -110,6 +112,10 @@ impl eframe::App for Ventana {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.contenido(ui));
         });
         egui::CentralPanel::default().frame(marco).show(ui, |ui| self.galeria(ui));
+        // Si se conecta o desconecta algo, las listas se ponen al día solas.
+        if self.revisado.elapsed() > Duration::from_secs(3) {
+            self.releer();
+        }
         // Mientras se arrastra un control se espera a soltarlo.
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.aplicar();
@@ -129,6 +135,7 @@ fn medidor(ui: &mut egui::Ui, f: &Fuente) {
 
 impl Ventana {
     fn releer(&mut self) {
+        self.revisado = Instant::now();
         self.monitores = sistema::monitores();
         self.mics = std::thread::spawn(|| {
             sistema::iniciar_com();
@@ -136,11 +143,24 @@ impl Ventana {
         })
         .join()
         .unwrap_or_default();
+        // Al desconectar y volver a conectar un micrófono Windows puede darle otro id: se busca por el nombre.
+        let c = &mut self.cfg;
+        if !c.mic.is_empty()
+            && c.mic != SIN_MIC
+            && !c.mic_nombre.is_empty()
+            && !self.mics.iter().any(|m| m.id == c.mic)
+            && let Some(m) = self.mics.iter().find(|m| m.nombre == c.mic_nombre)
+        {
+            c.mic = m.id.clone();
+        }
     }
 
     /// Aplica los cambios y reinicia solo lo que haga falta.
     fn aplicar(&mut self) {
         let antes = self.est.config();
+        if let Some(m) = self.mics.iter().find(|m| m.id == self.cfg.mic) {
+            self.cfg.mic_nombre = m.nombre.clone();
+        }
         let c = &self.cfg;
         if antes == *c {
             return;
@@ -279,9 +299,13 @@ impl Ventana {
         let porcentaje = |n: f64, _: std::ops::RangeInclusive<usize>| format!("{:.0} %", n * 100.0);
         ui.strong("Tu voz");
         let nombre = match c.mic.as_str() {
-            "" => "Micrófono predeterminado",
-            SIN_MIC => "No grabar mi voz",
-            id => self.mics.iter().find(|m| m.id == id).map_or("Micrófono desconectado", |m| m.nombre.as_str()),
+            "" => "Micrófono predeterminado".to_string(),
+            SIN_MIC => "No grabar mi voz".to_string(),
+            id => match self.mics.iter().find(|m| m.id == id) {
+                Some(m) => m.nombre.clone(),
+                // Mientras no vuelva, se graba con el que lo sustituye (ver audio.rs).
+                None => format!("{} (desconectado)", if c.mic_nombre.is_empty() { "Micrófono" } else { &c.mic_nombre }),
+            },
         };
         egui::ComboBox::from_id_salt("mic").selected_text(nombre).width(ui.available_width()).show_ui(ui, |ui| {
             ui.selectable_value(&mut c.mic, String::new(), "Micrófono predeterminado");
