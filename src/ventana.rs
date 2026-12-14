@@ -34,8 +34,11 @@ struct Ventana {
     revisado: Instant, // última vez que se buscaron pantallas y micrófonos nuevos
     clips: Lista,
     miniaturas: HashMap<PathBuf, TextureHandle>,
-    elegido: Option<PathBuf>, // el clip que se copia con Ctrl+C
-    editor: Option<Editor>,   // abierto con doble clic en un clip
+    elegidos: Vec<PathBuf>,  // clips seleccionados (Ctrl/Mayús + clic para varios)
+    ancla: Option<PathBuf>,  // desde dónde se cuenta Mayús + clic
+    editor: Option<Editor>,  // abierto con doble clic en un clip
+    cola: Vec<Arc<Clip>>,    // clips que faltan por editar cuando se editan varios
+    borrar: Vec<PathBuf>,    // clips pendientes de confirmar que se eliminan
 }
 
 pub fn abrir(est: Arc<Estado>) {
@@ -59,8 +62,11 @@ pub fn abrir(est: Arc<Estado>) {
                 mics: vec![],
                 clips,
                 miniaturas: HashMap::new(),
-                elegido: None,
+                elegidos: vec![],
+                ancla: None,
                 editor: None,
+                cola: vec![],
+                borrar: vec![],
                 revisado: Instant::now(),
             };
             v.releer();
@@ -103,7 +109,16 @@ impl eframe::App for Ventana {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         if let Some(e) = &mut self.editor {
             if e.ui(ui) {
+                let todo = e.terminar_todo;
                 self.editor = None;
+                if todo {
+                    self.cola.clear();
+                }
+                // Si se eligieron varios, se pasa al siguiente.
+                if !self.cola.is_empty() {
+                    let c = self.cola.remove(0);
+                    self.editar(&c, ui.ctx());
+                }
             }
             return;
         }
@@ -383,24 +398,37 @@ impl Ventana {
     fn galeria(&mut self, ui: &mut egui::Ui) {
         let clips = bloquear(&self.clips).clone();
         self.miniaturas.retain(|r, _| clips.iter().any(|c| c.ruta == *r));
-        if self.elegido.as_ref().is_some_and(|r| !clips.iter().any(|c| c.ruta == *r)) {
-            self.elegido = None;
-        }
+        self.elegidos.retain(|r| clips.iter().any(|c| c.ruta == *r));
         if let Some(e) = bloquear(&arrastre::FALLO).take() {
             *bloquear(&self.est.mensaje) = e;
         }
-        // Ctrl+C copia el clip elegido.
-        if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
-            && let Some(r) = self.elegido.clone()
-        {
-            self.copiar(&r);
+        let nada_escrito = !ui.ctx().egui_wants_keyboard_input();
+        // Ctrl+C copia los clips elegidos; Ctrl+A los elige todos; Supr los elimina; Esc quita la selección.
+        if nada_escrito && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) && !self.elegidos.is_empty() {
+            self.copiar(&self.elegidos.clone());
         }
+        if nada_escrito && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            self.elegidos = clips.iter().map(|c| c.ruta.clone()).collect();
+        }
+        if nada_escrito && ui.input(|i| i.key_pressed(egui::Key::Delete)) && !self.elegidos.is_empty() {
+            self.borrar = self.elegidos.clone();
+        }
+        if nada_escrito && self.borrar.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.elegidos.clear();
+        }
+        self.confirmar_borrado(ui.ctx());
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Tus clips").size(20.0).strong());
             ui.label(RichText::new(clips.len().to_string()).size(16.0).weak());
+            if self.elegidos.len() > 1 {
+                ui.label(RichText::new(format!("· {} seleccionados", self.elegidos.len())).size(14.0));
+            }
         });
-        ui.label(RichText::new("Doble clic para editar. Arrástralo a otro programa o cópialo con Ctrl + C.").weak());
+        ui.label(
+            RichText::new("Doble clic para editar. Ctrl o Mayús + clic para elegir varios. Arrástralos o cópialos con Ctrl + C.")
+                .weak(),
+        );
         ui.add_space(6.0);
         if clips.is_empty() {
             ui.add_space(60.0);
@@ -419,19 +447,19 @@ impl Ventana {
             for fila in clips.chunks(columnas as usize) {
                 ui.horizontal(|ui| {
                     for c in fila {
-                        self.tarjeta(ui, c, ancho);
+                        self.tarjeta(ui, c, ancho, &clips);
                     }
                 });
             }
         });
     }
 
-    fn tarjeta(&mut self, ui: &mut egui::Ui, c: &Arc<Clip>, ancho: f32) {
+    fn tarjeta(&mut self, ui: &mut egui::Ui, c: &Arc<Clip>, ancho: f32, clips: &[Arc<Clip>]) {
         let alto = (ancho * 9.0 / 16.0).round();
         let (zona, r) = ui.allocate_exact_size(vec2(ancho, alto + 46.0), Sense::click_and_drag());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Clip {}", c.titulo)));
         if ui.is_rect_visible(zona) {
-            let elegido = self.elegido.as_ref() == Some(&c.ruta);
+            let elegido = self.elegidos.contains(&c.ruta);
             let v = ui.visuals();
             let fondo = if r.hovered() { v.widgets.hovered.bg_fill } else { v.widgets.inactive.bg_fill };
             let (texto, suave, azul) = (v.strong_text_color(), v.weak_text_color(), v.selection.bg_fill);
@@ -458,45 +486,165 @@ impl Ventana {
                 p.rect_stroke(zona, 6.0, egui::Stroke::new(2.0, azul), egui::StrokeKind::Inside);
             }
         }
+        // Arrastrar uno que ya estaba elegido se lleva todos los elegidos; si no, solo ese.
         if r.drag_started_by(egui::PointerButton::Primary) {
-            self.elegido = Some(c.ruta.clone());
-            arrastre::empezar(&c.ruta);
+            if !self.elegidos.contains(&c.ruta) {
+                self.elegidos = vec![c.ruta.clone()];
+                self.ancla = Some(c.ruta.clone());
+            }
+            arrastre::empezar(&self.elegidos);
         }
         if r.clicked() {
-            self.elegido = Some(c.ruta.clone());
+            // Las teclas que iban con el propio clic: si se sueltan muy rápido, `i.modifiers` ya no las ve.
+            let m = ui.input(|i| {
+                i.events
+                    .iter()
+                    .rev()
+                    .find_map(|e| match e {
+                        egui::Event::PointerButton { button: egui::PointerButton::Primary, modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or(i.modifiers)
+            });
+            let ancla = self.ancla.as_ref().and_then(|a| clips.iter().position(|x| x.ruta == *a));
+            let aqui = clips.iter().position(|x| x.ruta == c.ruta);
+            if m.shift
+                && let (Some(a), Some(b)) = (ancla, aqui)
+            {
+                // Mayús + clic: todos los que hay entre el anterior y este.
+                let (de, a) = (a.min(b), a.max(b));
+                let tramo = clips[de..=a].iter().map(|x| x.ruta.clone());
+                if m.command {
+                    for t in tramo {
+                        if !self.elegidos.contains(&t) {
+                            self.elegidos.push(t);
+                        }
+                    }
+                } else {
+                    self.elegidos = tramo.collect();
+                }
+            } else if m.command {
+                // Ctrl + clic: lo añade o lo quita.
+                if let Some(i) = self.elegidos.iter().position(|x| *x == c.ruta) {
+                    self.elegidos.remove(i);
+                } else {
+                    self.elegidos.push(c.ruta.clone());
+                }
+                self.ancla = Some(c.ruta.clone());
+            } else {
+                self.elegidos = vec![c.ruta.clone()];
+                self.ancla = Some(c.ruta.clone());
+            }
         }
         if r.double_clicked() {
+            self.elegidos = vec![c.ruta.clone()];
             self.editar(c, ui.ctx());
         }
+        // Clic derecho sobre uno que no estaba elegido: pasa a ser el único elegido.
+        if r.secondary_clicked() && !self.elegidos.contains(&c.ruta) {
+            self.elegidos = vec![c.ruta.clone()];
+            self.ancla = Some(c.ruta.clone());
+        }
         r.context_menu(|ui| {
-            if ui.button("Editar").clicked() {
-                self.editar(c, ui.ctx());
-                ui.close();
-            }
-            if ui.button("Ver en el reproductor").clicked() {
-                abrir_clip(&c.ruta);
-                ui.close();
-            }
-            if ui.button("Copiar").clicked() {
-                self.copiar(&c.ruta);
-                ui.close();
-            }
-            if ui.button("Mostrar en la carpeta").clicked() {
-                let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", c.ruta.display())).spawn();
-                ui.close();
+            let varios = self.elegidos.len() > 1;
+            if varios {
+                let n = self.elegidos.len();
+                ui.label(RichText::new(format!("{n} clips seleccionados")).weak());
+                if ui.button(format!("Editar los {n} clips")).clicked() {
+                    let mut lista: Vec<Arc<Clip>> =
+                        clips.iter().filter(|x| self.elegidos.contains(&x.ruta)).cloned().collect();
+                    let primero = lista.remove(0);
+                    self.cola = lista;
+                    self.editar(&primero, ui.ctx());
+                    ui.close();
+                }
+                if ui.button(format!("Copiar los {n} clips")).clicked() {
+                    self.copiar(&self.elegidos.clone());
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(RichText::new(format!("Eliminar los {n} clips")).color(ROJO)).clicked() {
+                    self.borrar = self.elegidos.clone();
+                    ui.close();
+                }
+            } else {
+                if ui.button("Editar").clicked() {
+                    self.editar(c, ui.ctx());
+                    ui.close();
+                }
+                if ui.button("Ver en el reproductor").clicked() {
+                    abrir_clip(&c.ruta);
+                    ui.close();
+                }
+                if ui.button("Copiar").clicked() {
+                    self.copiar(std::slice::from_ref(&c.ruta));
+                    ui.close();
+                }
+                if ui.button("Mostrar en la carpeta").clicked() {
+                    let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", c.ruta.display())).spawn();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(RichText::new("Eliminar").color(ROJO)).clicked() {
+                    self.borrar = vec![c.ruta.clone()];
+                    ui.close();
+                }
             }
         });
         r.on_hover_cursor(CursorIcon::Grab);
     }
 
     fn editar(&mut self, c: &Clip, ctx: &egui::Context) {
-        self.editor = Some(Editor::abrir(&c.ruta, c.titulo.clone(), self.cfg.carpeta.clone(), ctx));
+        let mut e = Editor::abrir(&c.ruta, c.titulo.clone(), self.cfg.carpeta.clone(), ctx);
+        e.restantes = self.cola.len();
+        self.editor = Some(e);
     }
 
-    fn copiar(&self, r: &Path) {
-        *bloquear(&self.est.mensaje) = match arrastre::copiar(r) {
-            Ok(()) => "Clip copiado. Pégalo con Ctrl + V.".into(),
-            Err(e) => format!("No se pudo copiar el clip: {}", e.message()),
+    fn copiar(&self, rutas: &[PathBuf]) {
+        let n = rutas.len();
+        *bloquear(&self.est.mensaje) = match arrastre::copiar(rutas) {
+            Ok(()) if n == 1 => "Clip copiado. Pégalo con Ctrl + V.".into(),
+            Ok(()) => format!("{n} clips copiados. Pégalos con Ctrl + V."),
+            Err(e) => format!("No se pudo copiar: {}", e.message()),
         };
+    }
+
+    /// Pregunta antes de eliminar. Los clips van a la papelera, así que se pueden recuperar.
+    fn confirmar_borrado(&mut self, ctx: &egui::Context) {
+        if self.borrar.is_empty() {
+            return;
+        }
+        let n = self.borrar.len();
+        let mut respuesta = None;
+        egui::Modal::new(egui::Id::unique("borrar")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            let titulo = if n == 1 { "¿Eliminar este clip?".to_string() } else { format!("¿Eliminar {n} clips?") };
+            ui.label(RichText::new(titulo).size(17.0).strong());
+            ui.label("Irán a la papelera de reciclaje; desde allí puedes recuperarlos.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Eliminar").color(ROJO)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    respuesta = Some(true);
+                }
+                if ui.button("Cancelar").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    respuesta = Some(false);
+                }
+            });
+        });
+        match respuesta {
+            Some(true) => {
+                let rutas = std::mem::take(&mut self.borrar);
+                *bloquear(&self.est.mensaje) = match arrastre::a_la_papelera(&rutas) {
+                    Ok(()) if n == 1 => "Clip enviado a la papelera.".into(),
+                    Ok(()) => format!("{n} clips enviados a la papelera."),
+                    Err(e) => format!("No se pudo eliminar: {}", e.message()),
+                };
+                self.elegidos.retain(|r| !rutas.contains(r));
+                // Se quita de la lista ya, sin esperar a que se vuelva a leer la carpeta.
+                bloquear(&self.clips).retain(|c| !rutas.contains(&c.ruta));
+            }
+            Some(false) => self.borrar.clear(),
+            None => {}
+        }
     }
 }

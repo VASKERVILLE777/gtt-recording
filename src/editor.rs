@@ -64,6 +64,10 @@ pub struct Editor {
     mensaje: Option<(bool, String)>,
     salir_sin_guardar: bool,
     cambios: bool,
+    /// Cuántos clips elegidos quedan por editar después de este.
+    pub restantes: usize,
+    /// Al cerrar: `true` si se dejan también los que quedaban.
+    pub terminar_todo: bool,
 }
 
 /// «0:07.3»
@@ -116,6 +120,8 @@ impl Editor {
             mensaje: None,
             salir_sin_guardar: false,
             cambios: false,
+            restantes: 0,
+            terminar_todo: false,
         }
     }
 
@@ -162,16 +168,35 @@ impl Editor {
         let marco = egui::Frame::central_panel(ui.style()).inner_margin(12.0);
         egui::Panel::top("editor_barra").frame(marco).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let texto = if self.salir_sin_guardar { "¿Salir sin guardar?" } else { "Volver" };
-                if ui.add_enabled(!self.guardando(), egui::Button::new(texto)).clicked() {
+                // Con varios clips elegidos hay dos salidas: pasar al siguiente o dejarlos todos.
+                let mut pulsado = None;
+                if self.salir_sin_guardar {
+                    if ui.add_enabled(!self.guardando(), egui::Button::new("¿Salir sin guardar?")).clicked() {
+                        pulsado = Some(self.terminar_todo);
+                    }
+                    if ui.button("Seguir editando").clicked() {
+                        self.salir_sin_guardar = false;
+                    }
+                } else {
+                    if self.restantes > 0 {
+                        if ui.add_enabled(!self.guardando(), egui::Button::new("Terminar")).clicked() {
+                            pulsado = Some(true);
+                        }
+                        let texto = format!("Siguiente clip ({} más)", self.restantes);
+                        if ui.add_enabled(!self.guardando(), egui::Button::new(texto)).clicked() {
+                            pulsado = Some(false);
+                        }
+                    } else if ui.add_enabled(!self.guardando(), egui::Button::new("Volver")).clicked() {
+                        pulsado = Some(false);
+                    }
+                }
+                if let Some(todo) = pulsado {
+                    self.terminar_todo = todo;
                     if self.cambios && !self.salir_sin_guardar {
                         self.salir_sin_guardar = true;
                     } else {
                         cerrar = true;
                     }
-                }
-                if self.salir_sin_guardar && ui.button("Seguir editando").clicked() {
-                    self.salir_sin_guardar = false;
                 }
                 ui.label(RichText::new(format!("Editar · {}", self.nombre)).size(16.0).strong());
             });

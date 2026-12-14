@@ -10,14 +10,14 @@ Programa para Windows que graba tus mejores momentos mientras juegas. Hecho en R
 - **Grabación manual (F10):** empiezas y paras cuando quieras. Se escribe directamente en el disco.
 - **Tu voz y el sonido del PC**, cada uno con su volumen y en una sola pista, para que se oiga en cualquier reproductor.
 - **Hasta 60 FPS**, comprimiendo el vídeo con la tarjeta gráfica.
-- **Tus clips a la vista:** arrástralos a otro programa o cópialos con Ctrl + C.
+- **Tus clips a la vista:** arrástralos a otro programa o cópialos con Ctrl + C. Elige varios con Ctrl o Mayús + clic para arrastrarlos, copiarlos, editarlos uno tras otro o eliminarlos (van a la papelera).
 - **Editor incluido (doble clic en un clip):** dibujar encima, recortar el tiempo y la imagen, y cambiar la resolución o el peso máximo. El original nunca se modifica.
 
 Los clips se guardan en `Vídeos\Mis clips`. Todo se queda en tu PC: el programa no se conecta a internet.
 
 ## Descarga
 
-Baja `GTT-RECORDING-1.0.1.exe` desde [Releases](https://github.com/VASKERVILLE777/gtt-recording/releases/latest) y ábrelo. No hay que instalar nada.
+Baja `GTT-RECORDING-1.0.2.exe` desde [Releases](https://github.com/VASKERVILLE777/gtt-recording/releases/latest) y ábrelo. No hay que instalar nada.
 
 Como el programa es nuevo y no está firmado, Windows puede mostrar «Windows protegió su PC». Si lo has bajado de aquí, pulsa **Más información** y **Ejecutar de todas formas**.
 
