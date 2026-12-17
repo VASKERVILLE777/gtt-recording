@@ -6,12 +6,12 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Foundation::TimeSpan;
 use windows::Graphics::Capture::*;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{E_FAIL, HMODULE, RECT};
+use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -152,6 +152,111 @@ pub fn vista_salida(
         let mut salida = None;
         dev.CreateVideoProcessorOutputView(&tex, lista, &desc, Some(&mut salida))?;
         salida.ok_or_else(|| error("sin vista de salida"))
+    }
+}
+
+/// Vista previa: la tarjeta gráfica reduce la imagen con mipmaps y solo se lee una miniatura
+/// de unos 480 píxeles de ancho, unas cuatro veces por segundo y solo mientras se está mirando.
+struct Previa {
+    grande: ID3D11Texture2D,
+    vista: ID3D11ShaderResourceView,
+    lectura: ID3D11Texture2D,
+    nivel: u32,
+    tam: (usize, usize),
+    ultima: Instant,
+    copiada: bool, // la copia de la GPU está hecha y falta leerla
+    numero: u64,
+}
+
+impl Previa {
+    fn nueva(dev: &ID3D11Device, (w, h): (u32, u32)) -> Result<Self> {
+        let mut nivel = 0;
+        while (w >> nivel) > 480 || (h >> nivel) > 320 {
+            nivel += 1;
+        }
+        let tam = (((w >> nivel).max(1)) as usize, ((h >> nivel).max(1)) as usize);
+        unsafe {
+            let mut grande = None;
+            dev.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: nivel + 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut grande),
+            )?;
+            let grande = grande.ok_or_else(|| error("sin textura"))?;
+            let mut vista = None;
+            dev.CreateShaderResourceView(&grande, None, Some(&mut vista))?;
+            let mut lectura = None;
+            dev.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: tam.0 as u32,
+                    Height: tam.1 as u32,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut lectura),
+            )?;
+            Ok(Previa {
+                grande,
+                vista: vista.ok_or_else(|| error("sin vista"))?,
+                lectura: lectura.ok_or_else(|| error("sin textura"))?,
+                nivel,
+                tam,
+                ultima: Instant::now(),
+                copiada: false,
+                numero: 0,
+            })
+        }
+    }
+
+    /// Se lee lo que la GPU copió la vez anterior (así nunca hay que esperarla) y se pide la siguiente copia.
+    fn atender(&mut self, est: &Estado, ctx: &ID3D11DeviceContext, pantalla: &ID3D11Texture2D) {
+        if self.ultima.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        self.ultima = Instant::now();
+        unsafe {
+            if self.copiada {
+                self.copiada = false;
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                if ctx.Map(&self.lectura, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
+                    let (w, h) = self.tam;
+                    let mut rgba = vec![0u8; w * h * 4];
+                    for y in 0..h {
+                        let fila = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w * 4);
+                        for (d, o) in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(fila.chunks_exact(4)) {
+                            d.copy_from_slice(&[o[2], o[1], o[0], 255]);
+                        }
+                    }
+                    ctx.Unmap(&self.lectura, 0);
+                    self.numero += 1;
+                    *bloquear(&est.vista) = crate::motor::Vista { ancho: w, alto: h, rgba, numero: self.numero };
+                }
+            }
+            // Solo se trabaja si la ventana está enseñando la vista previa.
+            if est.vista_pedida.swap(false, Relaxed) {
+                ctx.CopySubresourceRegion(&self.grande, 0, 0, 0, 0, pantalla, 0, None);
+                ctx.GenerateMips(&self.vista);
+                ctx.CopySubresourceRegion(&self.lectura, 0, 0, 0, 0, &self.grande, self.nivel, None);
+                self.copiada = true;
+            }
+        }
     }
 }
 
@@ -398,20 +503,29 @@ impl Drop for Captura {
     }
 }
 
-/// Comprueba cada segundo que la pantalla que se graba sigue igual.
+/// Lo que se graba: una pantalla entera o una sola ventana.
+enum Origen {
+    Pantalla(String),
+    Ventana,
+}
+
+/// Comprueba cada segundo que la pantalla (o la ventana) que se graba sigue igual.
 struct Vigia {
     cambio: Arc<AtomicBool>,
     fin: Arc<AtomicBool>,
 }
 impl Vigia {
-    fn nuevo(id: String, handle: isize, tam: (u32, u32)) -> Vigia {
+    fn nuevo(origen: Origen, handle: isize, tam: (u32, u32)) -> Vigia {
         let (cambio, fin) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (c, f) = (cambio.clone(), fin.clone());
         std::thread::spawn(move || {
             while !f.load(Relaxed) {
                 std::thread::sleep(Duration::from_secs(1));
-                let igual = sistema::monitor(&id)
-                    .is_some_and(|m| m.handle == handle && sistema::resolucion(&m.id).is_none_or(|r| r == tam));
+                let igual = match &origen {
+                    Origen::Pantalla(id) => sistema::monitor(id)
+                        .is_some_and(|m| m.handle == handle && sistema::resolucion(&m.id).is_none_or(|r| r == tam)),
+                    Origen::Ventana => sistema::existe_ventana(handle),
+                };
                 if !igual {
                     c.store(true, Relaxed);
                     return;
@@ -429,13 +543,23 @@ impl Drop for Vigia {
 
 fn capturar(est: &Estado, cfg: &Config, generacion: u64) -> Result<()> {
     unsafe {
-        let mon = sistema::monitor(&cfg.monitor).ok_or_else(|| error("No encuentro ninguna pantalla"))?;
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        // Una ventana concreta, si se eligió; si no, la pantalla entera.
+        let (item, origen, handle): (GraphicsCaptureItem, _, _) = if cfg.ventana.is_empty() {
+            let mon = sistema::monitor(&cfg.monitor).ok_or_else(|| error("No encuentro ninguna pantalla"))?;
+            (interop.CreateForMonitor(HMONITOR(mon.handle as _))?, Origen::Pantalla(cfg.monitor.clone()), mon.handle)
+        } else {
+            let v = sistema::ventana(&cfg.ventana, &cfg.ventana_exe)
+                .ok_or_else(|| error(&format!("No encuentro la ventana «{}». ¿Está abierta?", cfg.ventana)))?;
+            (interop.CreateForWindow(HWND(v.handle as _))?, Origen::Ventana, v.handle)
+        };
         let (dev, ctx) = crear_gpu()?;
         let dxgi: IDXGIDevice = dev.cast()?;
         let dispositivo: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-        let item: GraphicsCaptureItem =
-            factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(HMONITOR(mon.handle as _))?;
         let tam = item.Size()?;
+        if tam.Width < 2 || tam.Height < 2 {
+            return Err(error("La ventana elegida está minimizada o no tiene tamaño"));
+        }
         let (w, h) = (tam.Width as u32, tam.Height as u32);
 
         // El codificador necesita medidas pares y como mucho 4096 de lado.
@@ -463,6 +587,7 @@ fn capturar(est: &Estado, cfg: &Config, generacion: u64) -> Result<()> {
         )?;
         let pantalla = pantalla.ok_or_else(|| error("sin textura"))?;
         let conversor = Conversor::nuevo(&dev, &ctx, &pantalla, (w, h), &f)?;
+        let mut vista = Previa::nueva(&dev, (w, h))?;
 
         let gestor = crear_gestor(&dev)?;
         let mut cod = Codificador::nuevo(&gestor, &f)?;
@@ -494,10 +619,14 @@ fn capturar(est: &Estado, cfg: &Config, generacion: u64) -> Result<()> {
         let (mut n, mut hay_imagen) = (0i64, false);
         // Si la pantalla se desconecta, vuelve o cambia de resolución, se empieza de nuevo con la actual.
         // Se vigila en otro hilo porque preguntarlo a Windows tarda y daría tirones al vídeo.
-        let vigia = Vigia::nuevo(cfg.monitor.clone(), mon.handle, (tam.Width as u32, tam.Height as u32));
+        let vigia = Vigia::nuevo(origen, handle, (tam.Width as u32, tam.Height as u32));
         while est.gen_video.load(Relaxed) == generacion && !est.salir.load(Relaxed) {
             if vigia.cambio.load(Relaxed) {
-                return Err(error("La pantalla cambió; reiniciando la captura"));
+                return Err(error(if cfg.ventana.is_empty() {
+                    "La pantalla cambió; reiniciando la captura"
+                } else {
+                    "La ventana que grabas se cerró; esperando a que vuelva"
+                }));
             }
             cod.atender(|mut p| {
                 p.t += inicio;
@@ -518,11 +647,18 @@ fn capturar(est: &Estado, cfg: &Config, generacion: u64) -> Result<()> {
             if let Some(fr) = ultima {
                 let c = fr.ContentSize()?;
                 if c.Width != tam.Width || c.Height != tam.Height {
-                    return Err(error("La pantalla cambió de resolución; reiniciando"));
+                    return Err(error(if cfg.ventana.is_empty() {
+                        "La pantalla cambió de resolución; reiniciando"
+                    } else {
+                        "La ventana cambió de tamaño; reiniciando"
+                    }));
                 }
                 let tex: ID3D11Texture2D = fr.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
                 ctx.CopyResource(&pantalla, &tex);
                 hay_imagen = true;
+            }
+            if hay_imagen {
+                vista.atender(est, &ctx, &pantalla);
             }
             n = n.max(t / paso); // si el PC va justo se saltan fotogramas, sin acumular retraso
             if hay_imagen

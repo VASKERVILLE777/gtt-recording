@@ -1102,9 +1102,10 @@ dependencies = [
 
 [[package]]
 name = "gtt_recording"
-version = "1.0.2"
+version = "1.0.7"
 dependencies = [
  "eframe",
+ "egui",
  "raw-window-handle",
  "serde",
  "serde_json",

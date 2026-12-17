@@ -16,12 +16,18 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{Interface, Result};
 
-#[derive(Clone)]
-pub struct Pedido {
+/// Un trozo de un vídeo: de `ini` a `fin` (100 ns, en el tiempo de ese vídeo).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Trozo {
     pub origen: PathBuf,
-    pub carpeta: PathBuf,
     pub ini: i64,
     pub fin: i64,
+}
+
+#[derive(Clone)]
+pub struct Pedido {
+    pub trozos: Vec<Trozo>, // se ponen uno detrás de otro
+    pub carpeta: PathBuf,
     pub encuadre: Encuadre,
     pub alto: u32,  // 0 = sin reducir
     pub megas: u32, // peso máximo; 0 = sin límite
@@ -33,6 +39,49 @@ pub struct Progreso {
     pub mil: AtomicU32, // de 0 a 1000
     pub cancelar: AtomicBool,
     pub resultado: Mutex<Option<std::result::Result<PathBuf, String>>>,
+}
+
+impl Pedido {
+    /// Lo que durará el resultado.
+    pub fn duracion(&self) -> i64 {
+        self.trozos.iter().map(|t| (t.fin - t.ini).max(0)).sum()
+    }
+}
+
+/// Une varios clips, uno detrás de otro, en un vídeo temporal para editarlos como uno solo.
+pub fn unir(rutas: Vec<PathBuf>, destino: PathBuf) -> Arc<Progreso> {
+    let pr = Arc::new(Progreso::default());
+    let q = pr.clone();
+    std::thread::spawn(move || {
+        iniciar_com();
+        let r = unir_ya(&rutas, &destino, &q).map(|()| destino.clone());
+        if r.is_err() {
+            let _ = std::fs::remove_file(&destino);
+        }
+        *bloquear(&q.resultado) = Some(r.map_err(|e| if q.cancelar.load(Relaxed) { "Cancelado".into() } else { e.message() }));
+    });
+    pr
+}
+
+fn unir_ya(rutas: &[PathBuf], destino: &Path, pr: &Progreso) -> Result<()> {
+    let mut trozos = vec![];
+    let mut grande = Info { dur: 0, ancho: 0, alto: 0, fps: 0.0 };
+    let mut bytes = 0;
+    for r in rutas {
+        let i = informacion(&lector(r, VIDEO, None, false)?)?;
+        // Se usa el tamaño del clip más grande; los demás se ajustan sin deformarse.
+        if i.ancho * i.alto > grande.ancho * grande.alto {
+            (grande.ancho, grande.alto) = (i.ancho, i.alto);
+        }
+        grande.fps = grande.fps.max(i.fps);
+        grande.dur += i.dur;
+        bytes += std::fs::metadata(r).map_or(0, |m| m.len());
+        trozos.push(Trozo { origen: r.clone(), ini: 0, fin: i.dur });
+    }
+    let p = Pedido { trozos, carpeta: PathBuf::new(), encuadre: Encuadre::TODO, alto: 0, megas: 0, trazos: vec![] };
+    let mut f = plan(&p, &grande, bytes);
+    f.bitrate = f.bitrate.max(12_000_000); // es un paso intermedio: que no pierda calidad
+    codificar(&p, pr, destino, f)
 }
 
 pub fn lanzar(p: Pedido) -> Arc<Progreso> {
@@ -49,7 +98,7 @@ pub fn lanzar(p: Pedido) -> Arc<Progreso> {
 /// Medidas y calidad del vídeo final.
 pub fn plan(p: &Pedido, i: &Info, bytes_origen: u64) -> Formato {
     let (cw, ch) = (i.ancho as f64 * p.encuadre.w as f64, i.alto as f64 * p.encuadre.h as f64);
-    let seg = ((p.fin - p.ini) as f64 / SEG as f64).max(0.1);
+    let seg = (p.duracion() as f64 / SEG as f64).max(0.1);
     let original = bytes_origen as f64 * 8.0 / (i.dur as f64 / SEG as f64).max(0.1);
     let medir = |alto: f64| {
         let e = if alto > 0.0 { (alto / ch).min(1.0) } else { 1.0 };
@@ -79,12 +128,16 @@ pub fn plan(p: &Pedido, i: &Info, bytes_origen: u64) -> Formato {
 }
 
 fn exportar(p: &Pedido, pr: &Progreso) -> std::result::Result<PathBuf, String> {
-    let bytes = std::fs::metadata(&p.origen).map_err(|e| e.to_string())?.len();
+    let primero = p.trozos.first().ok_or("No queda ningún trozo del vídeo")?;
+    let bytes = std::fs::metadata(&primero.origen).map_err(|e| e.to_string())?.len();
+    let info = lector(&primero.origen, VIDEO, None, false).and_then(|r| informacion(&r)).map_err(|e| e.message())?;
     let destino = nombre_libre(&p.carpeta, "Editado")?;
     let temporal = destino.with_extension("guardando.mp4");
     let mut ajuste = 1.0;
     for intento in 0..4 {
-        if let Err(e) = codificar(p, pr, &temporal, bytes, ajuste) {
+        let mut f = plan(p, &info, bytes);
+        f.bitrate = ((f.bitrate as f64 * ajuste) as u32).max(100_000);
+        if let Err(e) = codificar(p, pr, &temporal, f) {
             let _ = std::fs::remove_file(&temporal);
             return Err(if pr.cancelar.load(Relaxed) { "Cancelado".into() } else { e.message() });
         }
@@ -130,11 +183,24 @@ impl Compositor {
             })?;
             let proc_ = vdev.CreateVideoProcessor(&lista, 0)?;
             let todo = RECT { left: 0, top: 0, right: f.ancho as i32, bottom: f.alto as i32 };
-            for (i, zona, color) in [(0, recorte, 4 | 1 << 4), (1, todo, 0)] {
+            // Si la imagen tiene otra proporción (al unir clips distintos), se encaja con bandas negras.
+            let (rw, rh) = ((recorte.right - recorte.left) as f64, (recorte.bottom - recorte.top) as f64);
+            let (ow, oh) = (f.ancho as f64, f.alto as f64);
+            let encaje = if ((rw / rh) / (ow / oh) - 1.0).abs() < 0.01 {
+                todo
+            } else {
+                let e = (ow / rw).min(oh / rh);
+                let (w, h) = ((rw * e).round() as i32 & !1, (rh * e).round() as i32 & !1);
+                let (x, y) = (((f.ancho as i32 - w) / 2) & !1, ((f.alto as i32 - h) / 2) & !1);
+                RECT { left: x, top: y, right: x + w, bottom: y + h }
+            };
+            let negro = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
+            ctx.VideoProcessorSetOutputBackgroundColor(&proc_, false, &negro);
+            for (i, zona, dest, color) in [(0, recorte, encaje, 4 | 1 << 4), (1, todo, todo, 0)] {
                 ctx.VideoProcessorSetStreamFrameFormat(&proc_, i, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
                 ctx.VideoProcessorSetStreamAutoProcessingMode(&proc_, i, false);
                 ctx.VideoProcessorSetStreamSourceRect(&proc_, i, true, Some(&zona));
-                ctx.VideoProcessorSetStreamDestRect(&proc_, i, true, Some(&todo));
+                ctx.VideoProcessorSetStreamDestRect(&proc_, i, true, Some(&dest));
                 let c = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: color };
                 ctx.VideoProcessorSetStreamColorSpace(&proc_, i, &c);
             }
@@ -194,33 +260,46 @@ impl Compositor {
     }
 }
 
-/// Sonido del trozo elegido, en bloques que encajan exactamente con el principio del recorte.
+/// Sonido de un trozo. `ini` dice dónde cae en el resultado: la muestra del instante `t` del
+/// original va en la posición `(t - ini) * HZ / SEG`; `total` es dónde termina el trozo (en muestras).
 struct Sonido {
     r: Option<IMFSourceReader>,
     ini: i64,
-    total: i64,   // muestras que debe durar
+    total: i64,
+}
+
+/// Los sonidos de todos los trozos, uno detrás de otro, sin huecos ni solapes.
+#[derive(Default)]
+struct Sonidos {
+    lista: std::collections::VecDeque<Sonido>,
     escrito: i64, // muestras ya entregadas
 }
-impl Sonido {
+impl Sonidos {
     fn escribir(&mut self, w: &Escritor, hasta: i64) -> Result<()> {
-        while self.escrito < hasta.min(self.total) {
-            let sig = match &self.r {
+        while self.escrito < hasta {
+            let Some(s) = self.lista.front_mut() else { break };
+            if self.escrito >= s.total {
+                self.lista.pop_front();
+                continue;
+            }
+            let tope = hasta.min(s.total);
+            let sig = match &s.r {
                 Some(r) => siguiente(r, AUDIO)?,
                 None => None,
             };
             let Some((t, m)) = sig else {
                 // Sin sonido (o se acabó antes que la imagen): silencio hasta completar.
-                self.r = None;
-                let n = (self.total - self.escrito).min(HZ / 5);
+                s.r = None;
+                let n = (tope - self.escrito).min(HZ / 5);
                 w.audio(&vec![0; n as usize * 2], self.escrito)?;
                 self.escrito += n;
                 continue;
             };
             let datos: Vec<i16> =
                 con_bytes(&m, |d| d.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())?;
-            let pos = (t - self.ini) * HZ / SEG;
+            let pos = (t - s.ini) * HZ / SEG;
             let quitar = (self.escrito - pos).clamp(0, datos.len() as i64 / 2);
-            let n = (datos.len() as i64 / 2 - quitar).min(self.total - self.escrito);
+            let n = (datos.len() as i64 / 2 - quitar).min(s.total - self.escrito);
             if n > 0 {
                 w.audio(&datos[quitar as usize * 2..(quitar + n) as usize * 2], self.escrito)?;
                 self.escrito += n;
@@ -230,66 +309,70 @@ impl Sonido {
     }
 }
 
-fn codificar(p: &Pedido, pr: &Progreso, ruta: &Path, bytes: u64, ajuste: f64) -> Result<()> {
+fn codificar(p: &Pedido, pr: &Progreso, ruta: &Path, f: Formato) -> Result<()> {
     unsafe {
         let (dev, ctx) = crear_gpu()?;
         let gestor = crear_gestor(&dev)?;
-        let r = lector(&p.origen, VIDEO, Some(&gestor), false)?;
-        let info = informacion(&r)?;
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        r.SetCurrentMediaType(VIDEO, None, &t)?;
-        let mut f = plan(p, &info, bytes);
-        f.bitrate = ((f.bitrate as f64 * ajuste) as u32).max(100_000);
-
         let mut cod = Codificador::nuevo(&gestor, &f)?;
         let reserva = crear_reserva(&gestor, &f)?;
-        let (w, h) = (info.ancho as f32, info.alto as f32);
         let e = p.encuadre;
-        let recorte = RECT {
-            left: (e.x * w).round() as i32 & !1,
-            top: (e.y * h).round() as i32 & !1,
-            right: (((e.x + e.w) * w).round()).min(w) as i32,
-            bottom: (((e.y + e.h) * h).round()).min(h) as i32,
-        };
-        let mut comp: Option<Compositor> = None;
+        let mut comp: Option<(Compositor, (u32, u32))> = None;
         let mut capa = None;
         let mut pintados: Vec<usize> = vec![];
-        let mut sonido = Sonido { r: lector_audio(&p.origen), ini: 0, total: 0, escrito: 0 };
+        let mut sonidos = Sonidos::default();
         let mut escritor: Option<Escritor> = None;
         let mut listos: Vec<Paquete> = vec![];
         let cuadro = SEG / f.fps.max(1) as i64;
+        let total = p.duracion().max(1);
+        let mut hecho_antes = 0i64; // duración de los trozos ya terminados
+        let mut acum = 0i64; // dónde empieza el trozo actual en el resultado
 
-        ir_a(&r, p.ini)?;
-        let mut primero = None;
-        let mut fin_real = 0;
-        loop {
-            if pr.cancelar.load(Relaxed) {
-                return Err(error("Cancelado"));
-            }
-            let fuente = siguiente(&r, VIDEO)?.filter(|(t, _)| *t < p.fin);
-            if let Some((t, _)) = &fuente
-                && *t + cuadro / 2 < p.ini
-            {
-                continue;
-            }
-            if let Some((t, m)) = &fuente {
+        for trozo in &p.trozos {
+            let r = lector(&trozo.origen, VIDEO, Some(&gestor), false)?;
+            let info = informacion(&r)?;
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            r.SetCurrentMediaType(VIDEO, None, &t)?;
+            let (w, h) = (info.ancho as f32, info.alto as f32);
+            let recorte = RECT {
+                left: (e.x * w).round() as i32 & !1,
+                top: (e.y * h).round() as i32 & !1,
+                right: (((e.x + e.w) * w).round()).min(w) as i32,
+                bottom: (((e.y + e.h) * h).round()).min(h) as i32,
+            };
+            let fin = trozo.fin.min(info.dur);
+            ir_a(&r, trozo.ini)?;
+            let mut primero = None;
+            let mut fin_trozo = acum;
+            loop {
+                if pr.cancelar.load(Relaxed) {
+                    return Err(error("Cancelado"));
+                }
+                let fuente = siguiente(&r, VIDEO)?.filter(|(t, _)| *t < fin);
+                if let Some((t, _)) = &fuente
+                    && *t + cuadro / 2 < trozo.ini
+                {
+                    continue;
+                }
+                let Some((t, m)) = &fuente else { break };
                 let base = *primero.get_or_insert_with(|| {
-                    // El sonido arranca justo con la primera imagen.
-                    sonido.ini = *t;
-                    sonido.total = (p.fin.min(info.dur) - *t) * HZ / SEG;
-                    if let Some(a) = &sonido.r {
+                    // El sonido de este trozo arranca justo con su primera imagen.
+                    let a = lector_audio(&trozo.origen);
+                    if let Some(a) = &a {
                         let _ = ir_a(a, *t);
                     }
+                    sonidos.lista.push_back(Sonido { r: a, ini: *t - acum, total: (acum + fin - *t) * HZ / SEG });
                     *t
                 });
-                if comp.is_none() {
-                    let mut td = D3D11_TEXTURE2D_DESC::default();
-                    textura_de(m)?.0.GetDesc(&mut td);
-                    comp = Some(Compositor::nuevo(&dev, &ctx, (td.Width, td.Height), recorte, &f)?);
+                let mut td = D3D11_TEXTURE2D_DESC::default();
+                textura_de(m)?.0.GetDesc(&mut td);
+                if comp.as_ref().is_none_or(|(_, tam)| *tam != (td.Width, td.Height)) {
+                    comp = Some((Compositor::nuevo(&dev, &ctx, (td.Width, td.Height), recorte, &f)?, (td.Width, td.Height)));
+                    pintados.clear();
+                    capa = None;
                 }
-                let Some(c) = &comp else { return Err(error("sin compositor")) };
+                let Some((c, _)) = &comp else { return Err(error("sin compositor")) };
                 let ahora: Vec<usize> = (0..p.trazos.len()).filter(|i| p.trazos[*i].visible(*t)).collect();
                 if ahora != pintados {
                     let v: Vec<&Trazo> = ahora.iter().map(|i| &p.trazos[*i]).collect();
@@ -311,39 +394,57 @@ fn codificar(p: &Pedido, pr: &Progreso, ruta: &Path, bytes: u64, ajuste: f64) ->
                     std::thread::sleep(Duration::from_micros(500));
                 };
                 c.componer(m, capa.as_ref(), &destino)?;
-                cod.enviar(&destino, *t - base, cuadro)?;
-                fin_real = *t - base + cuadro;
-                let hecho = (*t - p.ini) as f64 / (p.fin - p.ini).max(1) as f64;
+                cod.enviar(&destino, acum + *t - base, cuadro)?;
+                fin_trozo = acum + *t - base + cuadro;
+                let hecho = (hecho_antes + *t - trozo.ini) as f64 / total as f64;
                 pr.mil.store((hecho * 1000.0).clamp(0.0, 999.0) as u32, Relaxed);
-            } else {
-                cod.vaciar(|p| listos.push(p))?;
+                escribir(&mut listos, &mut escritor, &mut sonidos, ruta, &f, cuadro)?;
             }
-            for mut q in listos.drain(..) {
-                q.dur = cuadro;
-                if escritor.is_none() {
-                    escritor = Some(Escritor::abrir(ruta, &f, &q)?);
-                }
-                if let Some(w) = &escritor {
-                    w.video(&q)?;
-                    sonido.escribir(w, q.t * HZ / SEG)?;
-                }
+            // El sonido de este trozo acaba donde acabó su imagen.
+            if primero.is_some()
+                && let Some(s) = sonidos.lista.back_mut()
+            {
+                s.total = fin_trozo * HZ / SEG;
             }
-            if fuente.is_none() {
-                break;
-            }
+            acum = fin_trozo;
+            hecho_antes += trozo.fin - trozo.ini;
         }
+        cod.vaciar(|p| listos.push(p))?;
+        escribir(&mut listos, &mut escritor, &mut sonidos, ruta, &f, cuadro)?;
         let w = escritor.ok_or_else(|| error("El trozo elegido no tiene imágenes"))?;
-        sonido.total = sonido.total.min(fin_real * HZ / SEG);
-        sonido.escribir(&w, i64::MAX)?;
+        sonidos.escribir(&w, acum * HZ / SEG)?;
         w.terminar()
     }
+}
+
+/// Escribe los fotogramas ya comprimidos y el sonido que les corresponde.
+fn escribir(
+    listos: &mut Vec<Paquete>,
+    escritor: &mut Option<Escritor>,
+    sonidos: &mut Sonidos,
+    ruta: &Path,
+    f: &Formato,
+    cuadro: i64,
+) -> Result<()> {
+    for mut q in listos.drain(..) {
+        q.dur = cuadro;
+        if escritor.is_none() {
+            *escritor = Some(Escritor::abrir(ruta, f, &q)?);
+        }
+        if let Some(w) = escritor {
+            w.video(&q)?;
+            sonidos.escribir(w, q.t * HZ / SEG)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod pruebas {
     use super::*;
     fn pedido(alto: u32, megas: u32, encuadre: Encuadre) -> Pedido {
-        Pedido { origen: "".into(), carpeta: "".into(), ini: 0, fin: 30 * SEG, encuadre, alto, megas, trazos: vec![] }
+        let trozos = vec![Trozo { origen: "".into(), ini: 0, fin: 30 * SEG }];
+        Pedido { trozos, carpeta: "".into(), encuadre, alto, megas, trazos: vec![] }
     }
     #[test]
     fn medidas_y_peso() {

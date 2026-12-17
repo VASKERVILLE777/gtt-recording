@@ -12,6 +12,8 @@ pub const SIN_MIC: &str = "no";
 pub struct Config {
     pub segundos: u32,   // duración del clip
     pub monitor: String, // nombre del monitor; vacío = principal
+    pub ventana: String,     // título de la ventana que se graba; vacío = toda la pantalla
+    pub ventana_exe: String, // programa de esa ventana, para encontrarla si cambia el título
     pub fps: u32,
     pub alto: u32,   // 0 = resolución original
     pub mbps: u32,   // calidad del vídeo
@@ -26,6 +28,7 @@ pub struct Config {
     pub shift: bool,
     pub tecla_libre: u32, // empezar y detener la grabación manual
     pub carpeta: PathBuf,
+    pub tam_ventana: Option<[f32; 2]>, // tamaño de la ventana del programa; None = calcularlo con la pantalla
 }
 
 impl Default for Config {
@@ -33,6 +36,8 @@ impl Default for Config {
         Self {
             segundos: 120,
             monitor: String::new(),
+            ventana: String::new(),
+            ventana_exe: String::new(),
             fps: 60,
             alto: 0,
             mbps: 20,
@@ -47,6 +52,7 @@ impl Default for Config {
             shift: false,
             tecla_libre: 0x79, // F10
             carpeta: crate::sistema::carpeta_videos().join("Mis clips"),
+            tam_ventana: None,
         }
     }
 }

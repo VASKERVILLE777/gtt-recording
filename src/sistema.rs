@@ -156,3 +156,109 @@ pub fn mic_recomendado() -> String {
         .map(|m| m.id)
         .unwrap_or_default()
 }
+
+/// Una ventana abierta en el escritorio que se puede grabar.
+#[derive(Clone)]
+pub struct VentanaAbierta {
+    pub handle: isize,
+    pub titulo: String,
+    pub exe: String, // p. ej. «RobloxPlayerBeta.exe»: sirve para encontrarla si cambia el título
+}
+impl VentanaAbierta {
+    pub fn texto(&self) -> String {
+        let t: String = if self.titulo.chars().count() > 48 {
+            self.titulo.chars().take(47).chain(['…']).collect()
+        } else {
+            self.titulo.clone()
+        };
+        if self.exe.is_empty() { t } else { format!("{t} · {}", self.exe) }
+    }
+}
+
+/// Ventanas visibles del escritorio, como las que salen en Alt + Tab (sin la de este programa).
+pub fn ventanas() -> Vec<VentanaAbierta> {
+    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::PWSTR;
+
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let v = &mut *(l.0 as *mut Vec<VentanaAbierta>);
+            if !IsWindowVisible(h).as_bool() || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+                return true.into();
+            }
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW.0 != 0 {
+                return true.into();
+            }
+            // Las ventanas «ocultas» por Windows (otras aplicaciones de la tienda, otros escritorios).
+            let mut oculta = 0u32;
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut oculta as *mut _ as _, 4);
+            if oculta != 0 {
+                return true.into();
+            }
+            let mut t = [0u16; 512];
+            let n = GetWindowTextW(h, &mut t) as usize;
+            if n == 0 {
+                return true.into();
+            }
+            let titulo = String::from_utf16_lossy(&t[..n]);
+            if titulo == "Program Manager" {
+                return true.into();
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == GetCurrentProcessId() {
+                return true.into();
+            }
+            let mut exe = String::new();
+            if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut b = [0u16; 1024];
+                let mut len = b.len() as u32;
+                if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut len).is_ok() {
+                    let ruta = String::from_utf16_lossy(&b[..len as usize]);
+                    exe = ruta.rsplit('\\').next().unwrap_or_default().to_string();
+                }
+                let _ = CloseHandle(p);
+            }
+            v.push(VentanaAbierta { handle: h.0 as isize, titulo, exe });
+        }
+        true.into()
+    }
+    let mut v: Vec<VentanaAbierta> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+/// Busca la ventana elegida: primero por el título exacto y, si cambió, por el programa.
+pub fn ventana(titulo: &str, exe: &str) -> Option<VentanaAbierta> {
+    let v = ventanas();
+    v.iter().find(|x| x.titulo == titulo).or_else(|| v.iter().find(|x| !exe.is_empty() && x.exe == exe)).cloned()
+}
+
+/// ¿Sigue abierta esa ventana?
+pub fn existe_ventana(handle: isize) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(windows::Win32::Foundation::HWND(handle as _))).as_bool() }
+}
+
+/// Zona útil de la pantalla principal (sin la barra de tareas), en píxeles, y su escala (1.0 = 100 %).
+pub fn zona_util() -> Option<(RECT, f32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(m, &mut i).as_bool() {
+            return None;
+        }
+        let (mut x, mut y) = (96, 96);
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        Some((i.rcWork, x as f32 / 96.0))
+    }
+}

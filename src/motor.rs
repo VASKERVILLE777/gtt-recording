@@ -97,6 +97,17 @@ pub struct Estado {
     pub libre_bytes: AtomicU64,
     pub aviso: Mutex<Option<(String, Instant)>>, // mensaje sobre la pantalla
     pub mensaje: Mutex<String>,                  // mensaje en la ventana
+    pub vista_pedida: AtomicBool,                // la ventana está mostrando la vista previa
+    pub vista: Mutex<Vista>,                     // última miniatura de lo que se graba
+}
+
+/// Miniatura pequeña (RGBA) de lo que se está capturando, para la vista previa.
+#[derive(Default)]
+pub struct Vista {
+    pub ancho: usize,
+    pub alto: usize,
+    pub rgba: Vec<u8>,
+    pub numero: u64, // cambia con cada miniatura nueva
 }
 
 /// Bloquea aunque otro hilo haya fallado: perder la grabación sería peor.
@@ -126,6 +137,8 @@ impl Estado {
             libre_bytes: Default::default(),
             aviso: Default::default(),
             mensaje: Default::default(),
+            vista_pedida: Default::default(),
+            vista: Default::default(),
         })
     }
     pub fn config(&self) -> Config {

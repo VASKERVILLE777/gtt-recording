@@ -8,7 +8,7 @@ pub enum Forma {
     Circulo,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Trazo {
     pub forma: Forma,
     pub puntos: Vec<[f32; 2]>, // de 0 a 1 dentro de la imagen original

@@ -78,10 +78,8 @@ fn prueba_editor(a: &[String]) -> i32 {
     let (ini, fin) = ((n(2) * motor::SEG as f64) as i64, (n(3) * motor::SEG as f64) as i64);
     let trazo = |forma, puntos, color, hasta| Trazo { forma, puntos, color, grosor: 0.02, desde: 0, hasta };
     let p = exportar::Pedido {
-        origen: (&a[0]).into(),
+        trozos: vec![exportar::Trozo { origen: (&a[0]).into(), ini, fin }],
         carpeta: (&a[1]).into(),
-        ini,
-        fin,
         encuadre: Encuadre { x: e[0], y: e[1], w: e[2], h: e[3] },
         alto: n(4) as u32,
         megas: n(5) as u32,

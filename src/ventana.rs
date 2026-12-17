@@ -2,12 +2,13 @@
 use crate::arrastre;
 use crate::config::{self, Config, DURACION_MAX, DURACION_MIN, SIN_MIC, TECLAS};
 use crate::editor::Editor;
+use crate::exportar;
 use crate::galeria::{self, Clip, Lista};
 use crate::grabacion;
 use crate::guardar::{self, duracion};
 use crate::motor::{Estado, Fuente, bloquear};
-use crate::sistema::{self, Microfono, Monitor};
-use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Rect, RichText, Sense, TextureHandle, vec2};
+use crate::sistema::{self, Microfono, Monitor, VentanaAbierta};
+use eframe::egui::{self, Align2, Color32, CursorIcon, FontFamily, FontId, Rect, RichText, Sense, Stroke, TextureHandle, vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
@@ -24,12 +25,114 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-const ROJO: Color32 = Color32::from_rgb(235, 70, 70);
+// Colores del diseño «Estudio ámbar».
+const ROJO: Color32 = Color32::from_rgb(244, 63, 94);
+const AMBAR: Color32 = Color32::from_rgb(251, 160, 36);
+const TINTA: Color32 = Color32::from_rgb(30, 18, 4); // texto sobre el ámbar
+const FONDO: Color32 = Color32::from_rgb(19, 18, 17);
+const PANEL: Color32 = Color32::from_rgb(27, 25, 23);
+const BORDE: Color32 = Color32::from_rgb(50, 46, 41);
+const CREMA: Color32 = Color32::from_rgb(240, 234, 226);
+const SUAVE: Color32 = Color32::from_rgb(160, 150, 138);
+const PISTA: Color32 = Color32::from_rgb(48, 43, 38);
+const BOTON: Color32 = Color32::from_rgb(44, 40, 36);
+const ENCIMA: Color32 = Color32::from_rgb(58, 53, 47);
+
+fn negrita() -> FontFamily {
+    FontFamily::Name("negrita".into())
+}
+
+/// Texto en Inter Bold.
+fn fuerte(t: impl Into<String>, tam: f32) -> RichText {
+    RichText::new(t).family(negrita()).size(tam)
+}
+
+/// Fuente Inter, iconos y colores del diseño «Estudio ámbar».
+fn tema(ctx: &egui::Context) {
+    let mut f = egui::FontDefinitions::default();
+    let normal = egui::FontData::from_static(include_bytes!("../assets/fuentes/Inter-Medium.otf"));
+    let gruesa = egui::FontData::from_static(include_bytes!("../assets/fuentes/Inter-Bold.otf"));
+    f.font_data.insert("inter".into(), Arc::new(normal));
+    f.font_data.insert("inter_negrita".into(), Arc::new(gruesa));
+    let lista = f.families.entry(FontFamily::Proportional).or_default();
+    lista.insert(0, "inter".into());
+    let mut lista_negrita = lista.clone();
+    lista_negrita[0] = "inter_negrita".into();
+    f.families.insert(negrita(), lista_negrita);
+    ctx.set_fonts(f);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = Color32::from_rgb(20, 19, 18);
+    v.faint_bg_color = FONDO;
+    v.selection.bg_fill = AMBAR;
+    v.selection.stroke = Stroke::new(1.0, TINTA);
+    v.slider_trailing_fill = true;
+    v.hyperlink_color = AMBAR;
+    let w = &mut v.widgets;
+    for (e, f) in [(&mut w.noninteractive, PANEL), (&mut w.inactive, BOTON), (&mut w.hovered, ENCIMA), (&mut w.active, ENCIMA), (&mut w.open, ENCIMA)] {
+        e.corner_radius = egui::CornerRadius::same(6);
+        e.bg_fill = f;
+        e.weak_bg_fill = f;
+    }
+    w.noninteractive.bg_stroke = Stroke::new(1.0, BORDE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, CREMA);
+    w.inactive.bg_stroke = Stroke::new(1.0, BORDE);
+    w.inactive.fg_stroke = Stroke::new(1.0, CREMA);
+    w.hovered.bg_stroke = Stroke::new(1.0, AMBAR);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(10.0, 5.0);
+        s.spacing.slider_width = 170.0;
+    });
+}
+
+/// Barra fina con los bordes redondos.
+fn barra_progreso(ui: &mut egui::Ui, v: f32, alto: f32, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), alto), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, alto / 2.0, PISTA);
+    let mut lleno = r;
+    lleno.set_width(r.width() * v.clamp(0.0, 1.0));
+    p.rect_filled(lleno, alto / 2.0, color);
+}
+
+/// Punto de estado con un halo suave.
+fn punto(ui: &mut egui::Ui, c: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 7.5, c.gamma_multiply(0.25));
+    ui.painter().circle_filled(r.center(), 4.5, c);
+}
+
+fn titulo(ui: &mut egui::Ui, t: &str) {
+    ui.add_space(6.0);
+    ui.label(fuerte(t, 13.5).color(AMBAR));
+}
+
+/// Botón de la columna de iconos de la izquierda.
+fn boton_riel(ui: &mut egui::Ui, icono: &str, texto: &str, activo: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(52.0, 56.0), if activo { Sense::hover() } else { Sense::click() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, texto));
+    let p = ui.painter();
+    if activo {
+        p.rect_filled(r, 10.0, AMBAR.gamma_multiply(0.16));
+    } else if resp.hovered() {
+        p.rect_filled(r, 10.0, BOTON);
+    }
+    let c = if activo { AMBAR } else if resp.hovered() { CREMA } else { SUAVE };
+    p.text(r.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, icono, FontId::proportional(20.0), c);
+    p.text(r.center() + vec2(0.0, 15.0), Align2::CENTER_CENTER, texto, FontId::proportional(10.5), c);
+    ui.add_space(6.0);
+    if activo { resp } else { resp.on_hover_cursor(CursorIcon::PointingHand) }
+}
 
 struct Ventana {
     est: Arc<Estado>,
     cfg: Config,
     monitores: Vec<Monitor>,
+    ventanas: Vec<VentanaAbierta>, // ventanas abiertas que se pueden grabar
     mics: Vec<Microfono>,
     revisado: Instant, // última vez que se buscaron pantallas y micrófonos nuevos
     clips: Lista,
@@ -37,14 +140,39 @@ struct Ventana {
     elegidos: Vec<PathBuf>,  // clips seleccionados (Ctrl/Mayús + clic para varios)
     ancla: Option<PathBuf>,  // desde dónde se cuenta Mayús + clic
     editor: Option<Editor>,  // abierto con doble clic en un clip
-    cola: Vec<Arc<Clip>>,    // clips que faltan por editar cuando se editan varios
+    union: Option<(Arc<exportar::Progreso>, usize)>, // clips que se están uniendo para editarlos juntos
+    temporal: Option<PathBuf>, // vídeo unido que se está editando; se borra al cerrar el editor
     borrar: Vec<PathBuf>,    // clips pendientes de confirmar que se eliminan
+    pestana: usize,          // pestaña de ajustes abierta: Clip, Audio o Vídeo
+    vista: Option<(TextureHandle, u64)>, // vista previa y el número de su miniatura
 }
 
+/// Tamaño con el que se abre la ventana: el último que se usó (o 900×850 la primera vez),
+/// recortado para que quepa entero en la pantalla principal con su escala.
+fn tam_inicial(guardado: Option<[f32; 2]>) -> [f32; 2] {
+    let [mut w, mut h] = guardado.unwrap_or([900.0, 850.0]);
+    if let Some((r, escala)) = sistema::zona_util() {
+        // Puntos lógicos que caben, dejando sitio para la barra de título y el borde.
+        let max_w = (r.right - r.left) as f32 / escala - 16.0;
+        let max_h = (r.bottom - r.top) as f32 / escala - 40.0;
+        w = w.min(max_w);
+        h = h.min(max_h);
+    }
+    [w.max(MIN_W), h.max(MIN_H)]
+}
+const MIN_W: f32 = 820.0;
+const MIN_H: f32 = 420.0;
+
 pub fn abrir(est: Arc<Estado>) {
+    let tam = tam_inicial(est.config().tam_ventana);
     let op = eframe::NativeOptions {
         // Sin el icono de egui: el nuestro se pone en «vestir_ventana».
-        viewport: egui::ViewportBuilder::default().with_icon(egui::IconData::default()).with_inner_size([900.0, 850.0]).with_min_inner_size([680.0, 420.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData::default())
+            .with_title(concat!("GTT RECORDING v", env!("CARGO_PKG_VERSION")))
+            .with_inner_size(tam)
+            .with_min_inner_size([MIN_W, MIN_H]),
+        centered: true,
         ..Default::default()
     };
     let e = est.clone();
@@ -53,23 +181,29 @@ pub fn abrir(est: Arc<Estado>) {
         op,
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
+            tema(&cc.egui_ctx);
             vestir_ventana(cc);
             let clips = galeria::arrancar(e.clone());
             let mut v = Ventana {
                 cfg: e.config(),
                 est: e,
                 monitores: vec![],
+                ventanas: vec![],
                 mics: vec![],
                 clips,
                 miniaturas: HashMap::new(),
                 elegidos: vec![],
                 ancla: None,
                 editor: None,
-                cola: vec![],
+                union: None,
+                temporal: None,
                 borrar: vec![],
                 revisado: Instant::now(),
+                pestana: 0,
+                vista: None,
             };
             v.releer();
+            limpiar_temporales();
             Ok(Box::new(v))
         }),
     );
@@ -91,7 +225,7 @@ fn vestir_ventana(cc: &eframe::CreationContext<'_>) {
     let ventana = HWND(w.hwnd.get() as _);
     unsafe {
         // Sin esto Windows puede pintarla clara y el nombre, que es blanco, no se ve.
-        for (que, color) in [(DWMWA_CAPTION_COLOR, 0x001B1B1Bu32), (DWMWA_TEXT_COLOR, 0x00FFFFFF), (DWMWA_BORDER_COLOR, 0x003C3C3C)] {
+        for (que, color) in [(DWMWA_CAPTION_COLOR, 0x0017191Bu32), (DWMWA_TEXT_COLOR, 0x00E2EAF0), (DWMWA_BORDER_COLOR, 0x00292E32)] {
             let _ = DwmSetWindowAttribute(ventana, que, &color as *const _ as _, 4);
         }
         let Ok(modulo) = GetModuleHandleW(None) else { return };
@@ -109,24 +243,47 @@ impl eframe::App for Ventana {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         if let Some(e) = &mut self.editor {
             if e.ui(ui) {
-                let todo = e.terminar_todo;
                 self.editor = None;
-                if todo {
-                    self.cola.clear();
-                }
-                // Si se eligieron varios, se pasa al siguiente.
-                if !self.cola.is_empty() {
-                    let c = self.cola.remove(0);
-                    self.editar(&c, ui.ctx());
+                if let Some(t) = self.temporal.take() {
+                    borrar_temporal(t);
                 }
             }
             return;
         }
-        let marco = egui::Frame::central_panel(ui.style()).inner_margin(18.0);
-        egui::Panel::left("ajustes").exact_size(440.0).resizable(false).frame(marco).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.contenido(ui));
-        });
-        egui::CentralPanel::default().frame(marco).show(ui, |ui| self.galeria(ui));
+        if self.union.is_some() {
+            self.uniendo(ui);
+            return;
+        }
+        // Se recuerda el tamaño de la ventana para abrirla igual la próxima vez.
+        if let Some(r) = ui.ctx().input(|i| i.viewport().inner_rect) {
+            let t = [r.width().round(), r.height().round()];
+            let minimizada = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+            if !minimizada && t[0] >= MIN_W && t[1] >= MIN_H && self.cfg.tam_ventana != Some(t) {
+                self.cfg.tam_ventana = Some(t);
+            }
+        }
+        // Arriba el estado y las acciones; a la izquierda los iconos; a la derecha los ajustes; en medio los clips.
+        let linea = Stroke::new(1.0, BORDE);
+        egui::Panel::top("barra")
+            .exact_size(84.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(18, 0)).stroke(linea))
+            .show(ui, |ui| self.barra(ui));
+        egui::Panel::left("riel")
+            .exact_size(72.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(10, 16)).stroke(linea))
+            .show(ui, |ui| self.riel(ui));
+        // En pantallas pequeñas los ajustes ocupan menos, para que los clips sigan viéndose.
+        let ancho_ajustes = (ui.available_width() * 0.3).clamp(300.0, 380.0);
+        egui::Panel::right("ajustes")
+            .exact_size(ancho_ajustes)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(16)).stroke(linea))
+            .show(ui, |ui| self.ajustes(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(FONDO).inner_margin(egui::Margin::same(20)))
+            .show(ui, |ui| self.galeria(ui));
         // Si se conecta o desconecta algo, las listas se ponen al día solas.
         if self.revisado.elapsed() > Duration::from_secs(3) {
             self.releer();
@@ -152,6 +309,7 @@ impl Ventana {
     fn releer(&mut self) {
         self.revisado = Instant::now();
         self.monitores = sistema::monitores();
+        self.ventanas = sistema::ventanas();
         self.mics = std::thread::spawn(|| {
             sistema::iniciar_com();
             sistema::microfonos()
@@ -181,7 +339,7 @@ impl Ventana {
             return;
         }
         *bloquear(&self.est.cfg) = c.clone();
-        if (&antes.monitor, antes.fps, antes.alto, antes.mbps) != (&c.monitor, c.fps, c.alto, c.mbps) {
+        if (&antes.monitor, &antes.ventana, antes.fps, antes.alto, antes.mbps) != (&c.monitor, &c.ventana, c.fps, c.alto, c.mbps) {
             self.est.gen_video.fetch_add(1, Relaxed);
         }
         if (&antes.mic, antes.grabar_pc) != (&c.mic, c.grabar_pc) {
@@ -196,59 +354,151 @@ impl Ventana {
         }
     }
 
-    fn contenido(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing.y = 8.0;
+    /// Barra de arriba: estado de la repetición, pausa, grabación manual y guardar clip.
+    fn barra(&mut self, ui: &mut egui::Ui) {
         let est = self.est.clone();
         let grabando = est.grabando.load(Relaxed);
         let libre = est.libre_activa.load(Relaxed);
+        let guardando = est.guardando.load(Relaxed);
+        let parando = libre && !est.libre.load(Relaxed);
         let (seg, megas) = {
             let v = bloquear(&est.video);
             (v.segundos(), v.paquetes.iter().map(|p| p.datos.len()).sum::<usize>() / 1_048_576)
         };
-
-        ui.horizontal(|ui| {
-            if grabando {
-                let (r, _) = ui.allocate_exact_size([14.0, 14.0].into(), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 6.0, ROJO);
-                ui.label(RichText::new("Repetición activa").size(20.0).strong());
-            } else {
-                ui.label(RichText::new("En pausa").size(20.0).strong());
+        let total = self.cfg.segundos;
+        let error = bloquear(&est.error_video).clone();
+        ui.horizontal_centered(|ui| {
+            ui.vertical(|ui| {
+                ui.add_space(18.0);
+                ui.label(fuerte("GTT", 24.0).color(AMBAR));
+                ui.add_space(-8.0);
+                ui.label(RichText::new(concat!("RECORDING  v", env!("CARGO_PKG_VERSION"))).size(10.5).color(SUAVE));
+            });
+            ui.add_space(14.0);
+            let ancho = (ui.available_width() - 420.0).clamp(160.0, 460.0);
+            ui.allocate_ui_with_layout(vec2(ancho, 52.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                egui::Frame::new()
+                    .fill(FONDO)
+                    .corner_radius(10)
+                    .stroke(Stroke::new(1.0, BORDE))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (texto, color) = if grabando { ("REPETICIÓN ACTIVA", ROJO) } else { ("EN PAUSA", SUAVE) };
+                            punto(ui, color);
+                            ui.label(fuerte(texto, 13.0).color(CREMA));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if grabando && !error.is_empty() {
+                                    ui.label(RichText::new(acortar(&error, 34)).size(12.0).color(ROJO)).on_hover_text(&error);
+                                } else {
+                                    let t = format!("{} / {} · {megas} MB", duracion((seg as u32).min(total)), duracion(total));
+                                    ui.label(RichText::new(t).size(12.0).color(SUAVE));
+                                }
+                            });
+                        });
+                        barra_progreso(ui, seg / total as f32, 6.0, if grabando { AMBAR } else { SUAVE });
+                    });
+            });
+            let pausa = egui::Button::new(RichText::new(if grabando { "⏸" } else { "▶" }).size(18.0))
+                .min_size(vec2(40.0, 40.0))
+                .corner_radius(10);
+            let ayuda = if grabando { "Pausar la repetición" } else { "Reanudar la repetición" };
+            if ui.add_enabled(!libre, pausa).on_hover_text(ayuda).clicked() {
+                est.cambiar_grabacion(!grabando);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let b = egui::Button::new(if grabando { "Pausar" } else { "Reanudar" });
-                if ui.add_enabled(!libre, b).clicked() {
-                    est.cambiar_grabacion(!grabando);
+                let texto = if guardando { "Guardando…".into() } else { format!("💾  Guardar clip  {}", self.cfg.nombre_tecla()) };
+                let b = egui::Button::new(fuerte(texto, 16.0).color(TINTA))
+                    .fill(AMBAR)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(10)
+                    .min_size(vec2(190.0, 44.0));
+                if ui.add_enabled(grabando && !guardando, b).clicked() {
+                    guardar::lanzar(&est);
+                }
+                // Grabación manual: el mismo botón empieza y termina.
+                let tecla = config::nombre(self.cfg.tecla_libre);
+                let b = if parando {
+                    egui::Button::new(fuerte("Guardando…", 15.0).color(CREMA)).fill(Color32::from_rgb(120, 30, 45))
+                } else if libre {
+                    let (s, mb) = (est.libre_segundos.load(Relaxed), est.libre_bytes.load(Relaxed) / 1_048_576);
+                    egui::Button::new(fuerte(format!("■  Detener  {} · {mb} MB", duracion(s)), 15.0).color(Color32::WHITE)).fill(ROJO)
+                } else {
+                    egui::Button::new(fuerte(format!("●  Grabar  {tecla}"), 15.0).color(ROJO))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.5, ROJO))
+                };
+                let b = b.corner_radius(10).min_size(vec2(150.0, 44.0));
+                let ayuda = format!("Grabación manual: empieza y termina con {tecla}");
+                if ui.add_enabled(grabando && !parando, b).on_hover_text(ayuda).clicked() {
+                    grabacion::alternar(&est);
                 }
             });
         });
-        let total = self.cfg.segundos;
-        ui.add(egui::ProgressBar::new((seg / total as f32).min(1.0)).text(format!(
-            "{} de {} en memoria · {megas} MB",
-            duracion((seg as u32).min(total)),
-            duracion(total)
-        )));
-        let e = bloquear(&est.error_video).clone();
-        if grabando && !e.is_empty() {
-            ui.colored_label(ROJO, e);
-        }
+    }
 
-        let guardando = est.guardando.load(Relaxed);
-        let texto = if guardando { "Guardando…".into() } else { format!("Guardar clip ({})", self.cfg.nombre_tecla()) };
-        let b = egui::Button::new(RichText::new(texto).size(18.0).strong()).min_size([ui.available_width(), 46.0].into());
-        if ui.add_enabled(grabando && !guardando, b).clicked() {
-            guardar::lanzar(&est);
-        }
-        let m = bloquear(&est.mensaje).clone();
-        if !m.is_empty() {
-            ui.label(m);
-        }
-        ui.separator();
+    /// Columna de iconos: clips, abrir carpeta, buscar dispositivos y Discord.
+    fn riel(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            boton_riel(ui, "🎞", "Clips", true).on_hover_text("Tus clips");
+            if boton_riel(ui, "📂", "Carpeta", false).on_hover_text("Abrir la carpeta de los clips").clicked() {
+                let carpeta = self.cfg.carpeta.clone();
+                let _ = std::fs::create_dir_all(&carpeta);
+                let _ = Command::new("explorer").arg(&carpeta).spawn();
+            }
+            if boton_riel(ui, "🔄", "Detectar", false).on_hover_text("Buscar pantallas, ventanas y micrófonos nuevos").clicked() {
+                self.releer();
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Discord").size(10.5).color(SUAVE));
+                if boton_discord(ui).clicked() {
+                    abrir_web(DISCORD);
+                }
+            });
+        });
+    }
 
+    /// Panel de la derecha con los ajustes en tres pestañas.
+    fn ajustes(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new().fill(FONDO).corner_radius(9).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let ancho = ((ui.available_width() - 4.0) / 3.0).floor();
+                for (i, n) in ["⏱ Clip", "🎤 Audio", "🎬 Vídeo"].into_iter().enumerate() {
+                    let puesta = self.pestana == i;
+                    let txt = if puesta { fuerte(n, 13.0).color(TINTA) } else { RichText::new(n).size(13.0).color(SUAVE) };
+                    let b = egui::Button::new(txt)
+                        .fill(if puesta { AMBAR } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(7)
+                        .min_size(vec2(ancho, 30.0));
+                    if ui.add(b).clicked() {
+                        self.pestana = i;
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.pestana {
+            0 => self.pestana_clip(ui),
+            1 => self.pestana_audio(ui),
+            _ => {
+                self.pestana_video(ui);
+                self.vista_previa(ui);
+            }
+        });
+    }
+
+    fn pestana_clip(&mut self, ui: &mut egui::Ui) {
+        let est = self.est.clone();
+        let libre = est.libre_activa.load(Relaxed);
         let c = &mut self.cfg;
-        ui.strong("Duración del clip");
+        titulo(ui, "Duración del clip");
         ui.add(
             egui::Slider::new(&mut c.segundos, DURACION_MIN..=DURACION_MAX)
                 .step_by(5.0)
+                .text("en memoria")
                 .custom_formatter(|n, _| duracion(n as u32)),
         );
         ui.horizontal_wrapped(|ui| {
@@ -257,7 +507,7 @@ impl Ventana {
             }
         });
 
-        ui.strong("Tecla para guardar");
+        titulo(ui, "Tecla para guardar");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut c.ctrl, "Ctrl");
             ui.checkbox(&mut c.alt, "Alt");
@@ -273,29 +523,14 @@ impl Ventana {
         if !e.is_empty() {
             ui.colored_label(ROJO, e);
         }
-        ui.separator();
 
-        ui.strong("Grabación manual");
-        let parando = libre && !est.libre.load(Relaxed);
+        titulo(ui, "Grabación manual");
         let tecla = config::nombre(c.tecla_libre);
-        let texto = match (libre, parando) {
-            (_, true) => "Guardando…".to_string(),
-            (true, _) => format!("Detener y guardar ({tecla})"),
-            _ => format!("Empezar a grabar ({tecla})"),
-        };
-        let mut b = egui::Button::new(RichText::new(texto).size(16.0).strong()).min_size([ui.available_width(), 38.0].into());
-        if libre {
-            b = b.fill(Color32::from_rgb(150, 35, 35));
-        }
-        if ui.add_enabled(grabando && !parando, b).clicked() {
-            grabacion::alternar(&est);
-        }
         ui.horizontal(|ui| {
             if libre {
-                let (r, _) = ui.allocate_exact_size([12.0, 12.0].into(), Sense::hover());
-                ui.painter().circle_filled(r.center(), 5.0, ROJO);
+                punto(ui, ROJO);
                 let (s, mb) = (est.libre_segundos.load(Relaxed), est.libre_bytes.load(Relaxed) / 1_048_576);
-                ui.label(RichText::new(format!("Grabando {} · {mb} MB", duracion(s))).strong());
+                ui.label(fuerte(format!("Grabando {} · {mb} MB", duracion(s)), 13.5));
             } else {
                 ui.label("Tecla");
                 egui::ComboBox::from_id_salt("tecla_libre").selected_text(tecla).show_ui(ui, |ui| {
@@ -309,10 +544,27 @@ impl Ventana {
         if !e.is_empty() {
             ui.colored_label(ROJO, e);
         }
-        ui.separator();
+        ui.label(RichText::new(format!("Pulsa {tecla} o el botón Grabar de arriba para empezar y parar.")).size(12.0).color(SUAVE));
 
+        titulo(ui, "Carpeta de los clips");
+        ui.label(RichText::new(c.carpeta.display().to_string()).size(12.5).color(SUAVE));
+        let carpeta = c.carpeta.clone();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("📂  Abrir carpeta").clicked() {
+                let _ = std::fs::create_dir_all(&carpeta);
+                let _ = Command::new("explorer").arg(&carpeta).spawn();
+            }
+            if ui.button("🔄  Actualizar dispositivos").clicked() {
+                self.releer();
+            }
+        });
+    }
+
+    fn pestana_audio(&mut self, ui: &mut egui::Ui) {
+        let est = self.est.clone();
+        let c = &mut self.cfg;
         let porcentaje = |n: f64, _: std::ops::RangeInclusive<usize>| format!("{:.0} %", n * 100.0);
-        ui.strong("Tu voz");
+        titulo(ui, "Tu voz");
         let nombre = match c.mic.as_str() {
             "" => "Micrófono predeterminado".to_string(),
             SIN_MIC => "No grabar mi voz".to_string(),
@@ -332,56 +584,193 @@ impl Ventana {
         ui.add(egui::Slider::new(&mut c.vol_mic, 0.0..=2.0).text("Volumen").custom_formatter(porcentaje));
         medidor(ui, &est.mic);
 
-        ui.checkbox(&mut c.grabar_pc, RichText::new("Sonido del PC").strong());
+        titulo(ui, "Sonido del PC");
+        ui.checkbox(&mut c.grabar_pc, "Grabar el sonido del PC");
         ui.add(egui::Slider::new(&mut c.vol_pc, 0.0..=2.0).text("Volumen").custom_formatter(porcentaje));
         medidor(ui, &est.pc);
-        ui.separator();
+    }
 
-        ui.strong("Vídeo");
+    /// Miniatura en directo de lo que se está grabando.
+    fn vista_previa(&mut self, ui: &mut egui::Ui) {
+        titulo(ui, "Vista previa");
+        let grabando = self.est.grabando.load(Relaxed);
+        self.est.vista_pedida.store(true, Relaxed);
+        {
+            let v = bloquear(&self.est.vista);
+            if v.numero > 0 && self.vista.as_ref().is_none_or(|(_, n)| *n != v.numero) {
+                let img = egui::ColorImage::from_rgba_unmultiplied([v.ancho, v.alto], &v.rgba);
+                match &mut self.vista {
+                    Some((t, n)) => {
+                        t.set(img, egui::TextureOptions::LINEAR);
+                        *n = v.numero;
+                    }
+                    None => self.vista = Some((ui.ctx().load_texture("vista_previa", img, egui::TextureOptions::LINEAR), v.numero)),
+                }
+            }
+        }
+        let ancho = ui.available_width();
+        let (zona, _) = ui.allocate_exact_size(vec2(ancho, (ancho * 9.0 / 16.0).round()), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(zona, 8.0, Color32::BLACK);
+        p.rect_stroke(zona, 8.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Outside);
+        match &self.vista {
+            Some((t, _)) => {
+                let s = t.resolution_vec2();
+                let s = s * (zona.width() / s.x).min(zona.height() / s.y);
+                let uv = Rect::from_min_max([0.0, 0.0].into(), [1.0, 1.0].into());
+                let dentro = Rect::from_center_size(zona.center(), s);
+                p.add(egui::epaint::RectShape::filled(dentro, 8.0, Color32::WHITE).with_texture(t.id(), uv));
+                if !grabando {
+                    p.rect_filled(zona, 8.0, Color32::from_black_alpha(150));
+                    p.text(zona.center(), Align2::CENTER_CENTER, "En pausa", FontId::new(14.0, negrita()), CREMA);
+                } else {
+                    let r = Rect::from_min_size(zona.min + vec2(8.0, 8.0), vec2(52.0, 20.0));
+                    p.rect_filled(r, 5.0, Color32::from_black_alpha(170));
+                    p.circle_filled(r.left_center() + vec2(10.0, 0.0), 3.5, ROJO);
+                    p.text(r.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, "VIVO", FontId::new(11.0, negrita()), CREMA);
+                }
+            }
+            None => {
+                let t = if grabando { "Esperando imagen…" } else { "En pausa" };
+                p.text(zona.center(), Align2::CENTER_CENTER, t, FontId::proportional(13.0), SUAVE);
+            }
+        }
+    }
+
+    fn pestana_video(&mut self, ui: &mut egui::Ui) {
+        let libre = self.est.libre_activa.load(Relaxed);
+        let c = &mut self.cfg;
+        titulo(ui, "Qué se graba");
         if libre {
-            ui.label(RichText::new("No se puede cambiar mientras grabas.").weak());
+            ui.label(RichText::new("No se puede cambiar mientras grabas.").color(SUAVE));
         }
         let actual = self.monitores.iter().find(|m| m.id == c.monitor).or(self.monitores.iter().find(|m| m.principal));
+        let texto = if c.ventana.is_empty() {
+            actual.map_or("Pantalla principal".into(), |m| format!("🖥  {}", m.texto()))
+        } else {
+            format!("🗔  Ventana: {}", c.ventana)
+        };
         ui.add_enabled_ui(!libre, |ui| {
             egui::ComboBox::from_id_salt("monitor")
-                .selected_text(actual.map_or("Pantalla principal".into(), |m| m.texto()))
+                .selected_text(texto)
                 .width(ui.available_width())
+                .height(420.0)
                 .show_ui(ui, |ui| {
+                    ui.label(RichText::new("Pantalla entera").weak());
                     for m in &self.monitores {
-                        ui.selectable_value(&mut c.monitor, m.id.clone(), m.texto());
+                        let puesto = c.ventana.is_empty() && actual.is_some_and(|a| a.id == m.id);
+                        if ui.selectable_label(puesto, m.texto()).clicked() {
+                            c.monitor = m.id.clone();
+                            c.ventana.clear();
+                            c.ventana_exe.clear();
+                        }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Una ventana").weak());
+                    if self.ventanas.is_empty() {
+                        ui.label("No hay ventanas abiertas");
+                    }
+                    for v in &self.ventanas {
+                        let puesto = c.ventana == v.titulo;
+                        if ui.selectable_label(puesto, v.texto()).clicked() {
+                            c.ventana = v.titulo.clone();
+                            c.ventana_exe = v.exe.clone();
+                        }
                     }
                 });
-            ui.horizontal_wrapped(|ui| {
+            if !c.ventana.is_empty() {
+                ui.label(RichText::new("Solo se graba esa ventana. Si la cierras, se espera a que vuelva a abrirse.").color(SUAVE));
+            }
+            titulo(ui, "Imagen");
+            let fila = |ui: &mut egui::Ui, nombre: &str| {
+                ui.add_sized([62.0, 20.0], egui::Label::new(RichText::new(nombre).color(SUAVE)));
+            };
+            ui.horizontal(|ui| {
+                fila(ui, "Tamaño");
                 for (n, a) in [("Original", 0), ("1080p", 1080), ("720p", 720)] {
                     ui.selectable_value(&mut c.alto, a, n);
                 }
-                ui.separator();
+            });
+            ui.horizontal(|ui| {
+                fila(ui, "Fluidez");
                 for f in [30, 60] {
                     ui.selectable_value(&mut c.fps, f, format!("{f} FPS"));
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Calidad");
+            ui.horizontal(|ui| {
+                fila(ui, "Calidad");
                 for (n, b) in [("Normal", 10), ("Alta", 20), ("Muy alta", 35)] {
                     ui.selectable_value(&mut c.mbps, b, n);
                 }
             });
         });
-        ui.separator();
-
-        ui.strong("Carpeta de los clips");
-        ui.label(c.carpeta.display().to_string());
-        let carpeta = c.carpeta.clone();
-        ui.horizontal(|ui| {
-            if ui.button("Abrir carpeta").clicked() {
-                let _ = std::fs::create_dir_all(&carpeta);
-                let _ = Command::new("explorer").arg(&carpeta).spawn();
-            }
-            if ui.button("Actualizar dispositivos").clicked() {
-                self.releer();
-            }
-        });
     }
+}
+
+/// Borra el vídeo unido en cuanto el reproductor lo suelta.
+fn borrar_temporal(t: PathBuf) {
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            if std::fs::remove_file(&t).is_ok() || !t.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+}
+
+/// Borra los vídeos unidos que quedaran de otras veces (por ejemplo, si se cerró el programa editándolos).
+fn limpiar_temporales() {
+    let Ok(lista) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for e in lista.flatten() {
+        let nombre = e.file_name().to_string_lossy().into_owned();
+        if nombre.starts_with("gtt-unido-") && nombre.ends_with(".mp4") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Invitación permanente al servidor de Discord.
+const DISCORD: &str = "https://discord.gg/7cBdjf9uHn";
+const BLURPLE: Color32 = Color32::from_rgb(88, 101, 242);
+
+/// Abre una dirección web con el navegador predeterminado.
+fn abrir_web(url: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::HSTRING;
+    unsafe {
+        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Botón cuadrado con el icono de Discord dibujado (sin imágenes).
+fn boton_discord(ui: &mut egui::Ui) -> egui::Response {
+    let (zona, r) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Únete a mi Discord"));
+    let r = r.on_hover_text("Únete a mi canal de Discord").on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    let fondo = if r.is_pointer_button_down_on() {
+        Color32::from_rgb(71, 82, 196)
+    } else if r.hovered() {
+        Color32::from_rgb(103, 115, 245)
+    } else {
+        BLURPLE
+    };
+    p.rect_filled(zona, 12.0, fondo);
+    // Logo oficial de Discord (Clyde), blanco, de los recursos de marca de Discord.
+    let logo = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::unique("logo_discord"))).unwrap_or_else(|| {
+        const LADO: usize = 96;
+        let alfa = include_bytes!("../assets/discord.alfa");
+        let rgba: Vec<u8> = alfa.iter().flat_map(|a| [255, 255, 255, *a]).collect();
+        let img = egui::ColorImage::from_rgba_unmultiplied([LADO, LADO], &rgba);
+        let t = ui.ctx().load_texture("logo_discord", img, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("logo_discord"), t.clone()));
+        t
+    });
+    let uv = Rect::from_min_max([0.0, 0.0].into(), [1.0, 1.0].into());
+    p.image(logo.id(), Rect::from_center_size(zona.center(), vec2(28.0, 28.0)), uv, Color32::WHITE);
+    r
 }
 
 /// Abre el clip con el reproductor de Windows.
@@ -419,17 +808,24 @@ impl Ventana {
         self.confirmar_borrado(ui.ctx());
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Tus clips").size(20.0).strong());
-            ui.label(RichText::new(clips.len().to_string()).size(16.0).weak());
-            if self.elegidos.len() > 1 {
-                ui.label(RichText::new(format!("· {} seleccionados", self.elegidos.len())).size(14.0));
+            ui.label(fuerte("Tus clips", 24.0).color(CREMA));
+            ui.label(RichText::new(clips.len().to_string()).size(16.0).color(SUAVE));
+            match self.elegidos.len() {
+                0 => {}
+                1 => drop(ui.label(RichText::new("· 1 seleccionado").size(13.0).color(AMBAR))),
+                n => drop(ui.label(RichText::new(format!("· {n} seleccionados")).size(13.0).color(AMBAR))),
             }
         });
         ui.label(
-            RichText::new("Doble clic para editar. Ctrl o Mayús + clic para elegir varios. Arrástralos o cópialos con Ctrl + C.")
-                .weak(),
+            RichText::new("Doble clic para editar · Ctrl o Mayús + clic para elegir varios · Arrástralos o cópialos con Ctrl + C")
+                .size(12.0)
+                .color(SUAVE),
         );
-        ui.add_space(6.0);
+        let m = bloquear(&self.est.mensaje).clone();
+        if !m.is_empty() {
+            ui.label(RichText::new(m).size(12.5).color(AMBAR));
+        }
+        ui.add_space(8.0);
         if clips.is_empty() {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
@@ -439,7 +835,7 @@ impl Ventana {
             return;
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let hueco = 12.0;
+            let hueco = 14.0;
             let libre = ui.available_width() - 10.0; // sitio para la barra de desplazamiento
             let columnas = ((libre + hueco) / (190.0 + hueco)).floor().max(1.0);
             let ancho = (libre - hueco * (columnas - 1.0)) / columnas;
@@ -456,17 +852,16 @@ impl Ventana {
 
     fn tarjeta(&mut self, ui: &mut egui::Ui, c: &Arc<Clip>, ancho: f32, clips: &[Arc<Clip>]) {
         let alto = (ancho * 9.0 / 16.0).round();
-        let (zona, r) = ui.allocate_exact_size(vec2(ancho, alto + 46.0), Sense::click_and_drag());
+        let (zona, r) = ui.allocate_exact_size(vec2(ancho, alto + 48.0), Sense::click_and_drag());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Clip {}", c.titulo)));
         if ui.is_rect_visible(zona) {
             let elegido = self.elegidos.contains(&c.ruta);
-            let v = ui.visuals();
-            let fondo = if r.hovered() { v.widgets.hovered.bg_fill } else { v.widgets.inactive.bg_fill };
-            let (texto, suave, azul) = (v.strong_text_color(), v.weak_text_color(), v.selection.bg_fill);
-            let p = ui.painter().with_clip_rect(zona.expand(2.0).intersect(ui.clip_rect()));
-            p.rect_filled(zona, 6.0, fondo);
+            let p = ui.painter().with_clip_rect(zona.expand(4.0).intersect(ui.clip_rect()));
+            if r.hovered() && !elegido {
+                p.rect_filled(zona.expand(3.0), 10.0, Color32::from_rgb(34, 31, 28));
+            }
             let foto = Rect::from_min_size(zona.min, vec2(ancho, alto));
-            p.rect_filled(foto, 6.0, Color32::BLACK);
+            p.rect_filled(foto, 8.0, Color32::BLACK);
             if let Some(img) = &c.imagen {
                 let t = self.miniaturas.entry(c.ruta.clone()).or_insert_with(|| {
                     ui.ctx().load_texture(c.ruta.to_string_lossy(), img.clone(), egui::TextureOptions::LINEAR)
@@ -474,17 +869,21 @@ impl Ventana {
                 let s = t.resolution_vec2();
                 let s = s * (foto.width() / s.x).min(foto.height() / s.y);
                 let uv = Rect::from_min_max([0.0, 0.0].into(), [1.0, 1.0].into());
-                p.image(t.id(), Rect::from_center_size(foto.center(), s), uv, Color32::WHITE);
+                let dentro = Rect::from_center_size(foto.center(), s);
+                p.add(egui::epaint::RectShape::filled(dentro, 8.0, Color32::WHITE).with_texture(t.id(), uv));
             } else {
-                p.text(foto.center(), Align2::CENTER_CENTER, "Sin vista previa", FontId::proportional(12.0), suave);
+                p.text(foto.center(), Align2::CENTER_CENTER, "Sin vista previa", FontId::proportional(12.0), SUAVE);
             }
-            let x = zona.min.x + 10.0;
-            let max = (ancho / 7.5) as usize;
-            p.text([x, foto.max.y + 7.0].into(), Align2::LEFT_TOP, acortar(&c.titulo, max), FontId::proportional(13.0), texto);
-            p.text([x, foto.max.y + 25.0].into(), Align2::LEFT_TOP, &c.detalle, FontId::proportional(12.0), suave);
             if elegido {
-                p.rect_stroke(zona, 6.0, egui::Stroke::new(2.0, azul), egui::StrokeKind::Inside);
+                p.rect_stroke(foto.expand(3.0), 10.0, Stroke::new(2.0, AMBAR), egui::StrokeKind::Inside);
+                let ok = foto.left_top() + vec2(14.0, 14.0);
+                p.circle_filled(ok, 9.0, AMBAR);
+                p.text(ok, Align2::CENTER_CENTER, "✔", FontId::proportional(11.0), TINTA);
             }
+            let x = zona.min.x + 2.0;
+            let max = (ancho / 7.5) as usize;
+            p.text([x, foto.max.y + 9.0].into(), Align2::LEFT_TOP, acortar(&c.titulo, max), FontId::new(13.5, negrita()), CREMA);
+            p.text([x, foto.max.y + 28.0].into(), Align2::LEFT_TOP, &c.detalle, FontId::proportional(12.0), SUAVE);
         }
         // Arrastrar uno que ya estaba elegido se lleva todos los elegidos; si no, solo ese.
         if r.drag_started_by(egui::PointerButton::Primary) {
@@ -550,12 +949,14 @@ impl Ventana {
             if varios {
                 let n = self.elegidos.len();
                 ui.label(RichText::new(format!("{n} clips seleccionados")).weak());
-                if ui.button(format!("Editar los {n} clips")).clicked() {
-                    let mut lista: Vec<Arc<Clip>> =
-                        clips.iter().filter(|x| self.elegidos.contains(&x.ruta)).cloned().collect();
-                    let primero = lista.remove(0);
-                    self.cola = lista;
-                    self.editar(&primero, ui.ctx());
+                if ui.button(format!("Unir y editar los {n} clips")).clicked() {
+                    // Del más antiguo al más nuevo (la lista va al revés).
+                    let rutas: Vec<PathBuf> =
+                        clips.iter().rev().filter(|x| self.elegidos.contains(&x.ruta)).map(|x| x.ruta.clone()).collect();
+                    let n = rutas.len();
+                    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+                    let destino = std::env::temp_dir().join(format!("gtt-unido-{nanos}.mp4"));
+                    self.union = Some((exportar::unir(rutas, destino), n));
                     ui.close();
                 }
                 if ui.button(format!("Copiar los {n} clips")).clicked() {
@@ -594,9 +995,41 @@ impl Ventana {
         r.on_hover_cursor(CursorIcon::Grab);
     }
 
+    /// Pantalla mientras se unen los clips elegidos; al terminar se abre el editor con el resultado.
+    fn uniendo(&mut self, ui: &mut egui::Ui) {
+        let Some((p, n)) = self.union.clone() else { return };
+        if let Some(r) = bloquear(&p.resultado).take() {
+            self.union = None;
+            match r {
+                Ok(ruta) => {
+                    let e = Editor::abrir(&ruta, format!("{n} clips unidos"), self.cfg.carpeta.clone(), ui.ctx());
+                    self.editor = Some(e);
+                    self.temporal = Some(ruta);
+                }
+                Err(e) => *bloquear(&self.est.mensaje) = format!("No se pudieron unir los clips: {e}"),
+            }
+            return;
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(FONDO)).show(ui, |ui| {
+            ui.add_space((ui.available_height() / 2.0 - 70.0).max(0.0));
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(420.0);
+                let v = p.mil.load(Relaxed) as f32 / 1000.0;
+                ui.label(fuerte(format!("Uniendo {n} clips…"), 20.0).color(CREMA));
+                ui.label(RichText::new("Se ponen uno detrás de otro, del más antiguo al más nuevo.").color(SUAVE));
+                ui.add_space(8.0);
+                barra_progreso(ui, v, 8.0, AMBAR);
+                ui.label(RichText::new(format!("{:.0} %", v * 100.0)).color(SUAVE));
+                ui.add_space(6.0);
+                if ui.button("Cancelar").clicked() {
+                    p.cancelar.store(true, Relaxed);
+                }
+            });
+        });
+    }
+
     fn editar(&mut self, c: &Clip, ctx: &egui::Context) {
-        let mut e = Editor::abrir(&c.ruta, c.titulo.clone(), self.cfg.carpeta.clone(), ctx);
-        e.restantes = self.cola.len();
+        let e = Editor::abrir(&c.ruta, c.titulo.clone(), self.cfg.carpeta.clone(), ctx);
         self.editor = Some(e);
     }
 

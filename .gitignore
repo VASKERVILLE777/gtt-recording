@@ -1,1 +1,26 @@
+# Compilación
 /target
+*.exe
+*.pdb
+
+# Copias de seguridad y archivos temporales
+/respaldo/
+respaldo/
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.tmp
+*.log
+*.zip
+*.guardando.mp4
+*.diff
+
+# Vídeos de prueba
+*.mp4
+
+# Editores y sistema
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
