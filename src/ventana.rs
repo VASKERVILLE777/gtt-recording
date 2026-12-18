@@ -106,6 +106,17 @@ fn punto(ui: &mut egui::Ui, c: Color32) {
     ui.painter().circle_filled(r.center(), 4.5, c);
 }
 
+/// Barra deslizante que se encoge para caber, con su número y su nombre, en el ancho que haya.
+fn deslizador(ui: &mut egui::Ui, s: egui::Slider<'_>, nombre: &str) -> egui::Response {
+    let texto = ui.fonts_mut(|f| f.layout_no_wrap(nombre.to_string(), FontId::proportional(14.0), Color32::WHITE).size().x);
+    let resto = texto + 70.0 + ui.spacing().item_spacing.x * 2.0; // nombre + casilla del número
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - resto).clamp(60.0, 170.0);
+        ui.add(s.text(nombre))
+    })
+    .inner
+}
+
 fn titulo(ui: &mut egui::Ui, t: &str) {
     ui.add_space(6.0);
     ui.label(fuerte(t, 13.5).color(AMBAR));
@@ -280,7 +291,15 @@ impl eframe::App for Ventana {
             .exact_size(ancho_ajustes)
             .resizable(false)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(16)).stroke(linea))
-            .show(ui, |ui| self.ajustes(ui));
+            .show(ui, |ui| {
+                // El contenido va en un hueco fijo: si algo no cabe se recorta, pero el panel no
+                // crece ni empuja su borde hacia los clips (eso los tapaba en la 1.0.7).
+                let hueco = ui.available_rect_before_wrap();
+                let mut dentro = ui.new_child(egui::UiBuilder::new().max_rect(hueco).layout(egui::Layout::top_down(egui::Align::Min)));
+                dentro.shrink_clip_rect(hueco);
+                self.ajustes(&mut dentro);
+                ui.advance_cursor_after_rect(hueco);
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(FONDO).inner_margin(egui::Margin::same(20)))
             .show(ui, |ui| self.galeria(ui));
@@ -495,11 +514,12 @@ impl Ventana {
         let libre = est.libre_activa.load(Relaxed);
         let c = &mut self.cfg;
         titulo(ui, "Duración del clip");
-        ui.add(
+        deslizador(
+            ui,
             egui::Slider::new(&mut c.segundos, DURACION_MIN..=DURACION_MAX)
                 .step_by(5.0)
-                .text("en memoria")
                 .custom_formatter(|n, _| duracion(n as u32)),
+            "en memoria",
         );
         ui.horizontal_wrapped(|ui| {
             for s in [30, 60, 120, 180, 300] {
@@ -581,12 +601,12 @@ impl Ventana {
             }
             ui.selectable_value(&mut c.mic, SIN_MIC.into(), "No grabar mi voz");
         });
-        ui.add(egui::Slider::new(&mut c.vol_mic, 0.0..=2.0).text("Volumen").custom_formatter(porcentaje));
+        deslizador(ui, egui::Slider::new(&mut c.vol_mic, 0.0..=2.0).custom_formatter(porcentaje), "Volumen");
         medidor(ui, &est.mic);
 
         titulo(ui, "Sonido del PC");
         ui.checkbox(&mut c.grabar_pc, "Grabar el sonido del PC");
-        ui.add(egui::Slider::new(&mut c.vol_pc, 0.0..=2.0).text("Volumen").custom_formatter(porcentaje));
+        deslizador(ui, egui::Slider::new(&mut c.vol_pc, 0.0..=2.0).custom_formatter(porcentaje), "Volumen");
         medidor(ui, &est.pc);
     }
 
