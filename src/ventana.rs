@@ -1,4 +1,5 @@
 //! La ventana: ajustes a la izquierda y clips guardados a la derecha.
+use crate::actualizar::{self, Fase};
 use crate::arrastre;
 use crate::config::{self, Config, DURACION_MAX, DURACION_MIN, SIN_MIC, TECLAS};
 use crate::editor::Editor;
@@ -156,6 +157,8 @@ struct Ventana {
     borrar: Vec<PathBuf>,    // clips pendientes de confirmar que se eliminan
     pestana: usize,          // pestaña de ajustes abierta: Clip, Audio o Vídeo
     vista: Option<(TextureHandle, u64)>, // vista previa y el número de su miniatura
+    actualizacion: actualizar::Compartido, // versión nueva en GitHub, si la hay
+    luego: bool,                           // se eligió «Más tarde»: no se vuelve a preguntar hasta reabrir
 }
 
 /// Tamaño con el que se abre la ventana: el último que se usó (o 900×850 la primera vez),
@@ -212,6 +215,8 @@ pub fn abrir(est: Arc<Estado>) {
                 revisado: Instant::now(),
                 pestana: 0,
                 vista: None,
+                actualizacion: actualizar::buscar(),
+                luego: false,
             };
             v.releer();
             limpiar_temporales();
@@ -265,6 +270,7 @@ impl eframe::App for Ventana {
             self.uniendo(ui);
             return;
         }
+        self.preguntar_actualizacion(ui.ctx());
         // Se recuerda el tamaño de la ventana para abrirla igual la próxima vez.
         if let Some(r) = ui.ctx().input(|i| i.viewport().inner_rect) {
             let t = [r.width().round(), r.height().round()];
@@ -1098,6 +1104,86 @@ impl Ventana {
             }
             Some(false) => self.borrar.clear(),
             None => {}
+        }
+    }
+}
+
+impl Ventana {
+    /// Si hay una versión nueva, pregunta antes de instalarla y muestra cómo va la descarga.
+    fn preguntar_actualizacion(&mut self, ctx: &egui::Context) {
+        let fase = bloquear(&self.actualizacion).clone();
+        match fase {
+            Fase::Nada => {}
+            Fase::Hay(_) if self.luego => {}
+            Fase::Hay(n) => {
+                let mut respuesta = None;
+                egui::Modal::new(egui::Id::unique("actualizar")).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(fuerte("¡Hay una versión nueva!", 18.0).color(AMBAR));
+                    ui.label(format!("GTT RECORDING v{} ya está disponible (tienes la v{}).", n.version, actualizar::ACTUAL));
+                    if !n.notas.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                            ui.label(RichText::new(&n.notas).size(12.5).color(SUAVE));
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Se descargará y el programa se reiniciará solo. Si estás grabando, se guarda antes.").size(12.0).color(SUAVE));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let b = egui::Button::new(fuerte("Actualizar ahora", 14.0).color(TINTA)).fill(AMBAR).stroke(Stroke::NONE);
+                        if ui.add(b).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            respuesta = Some(true);
+                        }
+                        if ui.button("Más tarde").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            respuesta = Some(false);
+                        }
+                    });
+                });
+                match respuesta {
+                    Some(true) => actualizar::instalar(&self.actualizacion, n),
+                    Some(false) => self.luego = true,
+                    None => {}
+                }
+            }
+            Fase::Bajando { version, hecho, total } => {
+                egui::Modal::new(egui::Id::unique("actualizar")).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(fuerte(format!("Descargando la v{version}…"), 16.0));
+                    ui.add_space(6.0);
+                    let v = if total > 0 { hecho as f32 / total as f32 } else { 0.0 };
+                    barra_progreso(ui, v, 8.0, AMBAR);
+                    ui.label(RichText::new(format!("{:.1} / {:.1} MB", hecho as f64 / 1_048_576.0, total as f64 / 1_048_576.0)).size(12.0).color(SUAVE));
+                });
+            }
+            Fase::Lista => {
+                egui::Modal::new(egui::Id::unique("actualizar")).show(ctx, |ui| {
+                    ui.label(fuerte("Actualización lista. Reiniciando…", 16.0));
+                });
+                // Al cerrarse, la ventana termina bien lo que esté guardando y abre la versión nueva.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Fase::Error(e) => {
+                let mut cerrar = false;
+                egui::Modal::new(egui::Id::unique("actualizar")).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(fuerte("No se pudo actualizar", 17.0).color(ROJO));
+                    ui.label(&e);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Descargar desde la web").clicked() {
+                            abrir_web(actualizar::PAGINA);
+                            cerrar = true;
+                        }
+                        if ui.button("Cerrar").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cerrar = true;
+                        }
+                    });
+                });
+                if cerrar {
+                    *bloquear(&self.actualizacion) = Fase::Nada;
+                }
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 //! GTT RECORDING: guarda en memoria los últimos minutos y, al pulsar una tecla, los convierte en un vídeo.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actualizar;
 mod arrastre;
 mod audio;
 mod config;
@@ -21,7 +22,7 @@ use config::Config;
 use motor::{Estado, bloquear};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -47,13 +48,25 @@ fn main() {
         std::process::exit(prueba_libre(&args[2..]));
     }
     // Solo una ventana a la vez: dos se pelearían por la tecla.
+    // Tras actualizarse, la versión vieja puede tardar un momento en cerrarse: se la espera.
+    let espera = if args.get(1).map(String::as_str) == Some("--actualizado") { 100 } else { 0 };
     let _unico = unsafe {
-        let m = CreateMutexW(None, false, w!("GrabadorClipsUnico"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            MessageBoxW(None, w!("GTT RECORDING ya está abierto."), w!("GTT RECORDING"), MB_ICONINFORMATION);
-            return;
+        let mut intento = 0;
+        loop {
+            let m = CreateMutexW(None, false, w!("GrabadorClipsUnico"));
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                break m;
+            }
+            if intento >= espera {
+                MessageBoxW(None, w!("GTT RECORDING ya está abierto."), w!("GTT RECORDING"), MB_ICONINFORMATION);
+                return;
+            }
+            if let Ok(m) = m {
+                let _ = CloseHandle(m);
+            }
+            intento += 1;
+            std::thread::sleep(Duration::from_millis(100));
         }
-        m
     };
     // Leer la configuración usa COM; va en otro hilo para no interferir con la ventana.
     let cfg = std::thread::spawn(|| {
@@ -67,6 +80,9 @@ fn main() {
     let e = est.clone();
     std::thread::spawn(move || tecla::hilo(e));
     ventana::abrir(est);
+    if actualizar::REINICIAR.load(Relaxed) {
+        actualizar::relanzar();
+    }
 }
 
 /// `--prueba-editor <clip> <carpeta> <desde s> <hasta s> <alto> <MB> <encuadre x,y,w,h>`: guarda una copia editada.
