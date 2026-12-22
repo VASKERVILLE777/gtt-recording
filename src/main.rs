@@ -48,6 +48,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--prueba-editor") {
         std::process::exit(prueba_editor(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("--prueba-reproducir") {
+        std::process::exit(prueba_reproducir(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("--prueba-recuperar") {
         std::process::exit(prueba_recuperar(&args[2..]));
     }
@@ -142,6 +145,37 @@ fn prueba_editor(a: &[String]) -> i32 {
     };
     println!("{r:?} en {:?}", t.elapsed());
     r.is_err() as i32
+}
+
+/// `--prueba-reproducir <clip> <desde s> <hasta s> [<desde s> <hasta s>…]`: reproduce esos trozos como el editor,
+/// sin ventana ni sonido, y falla si la reproducción se atasca.
+fn prueba_reproducir(a: &[String]) -> i32 {
+    sistema::iniciar_com();
+    let n: Vec<i64> = a[1..].iter().map(|x| (x.parse::<f64>().unwrap_or(0.0) * motor::SEG as f64) as i64).collect();
+    let trozos: Vec<(i64, i64)> = n.chunks_exact(2).map(|t| (t[0], t[1])).collect();
+    let (ini, fin) = (trozos[0].0, trozos[trozos.len() - 1].1);
+    let dura = trozos.iter().map(|(a, b)| b - a).sum::<i64>() as f64 / motor::SEG as f64;
+    let rep = reproductor::Reproductor::abrir((&a[0]).into(), Default::default());
+    rep.silenciar(true);
+    while rep.info().is_none() {
+        if let Some(e) = rep.error() {
+            println!("error: {e}");
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rep.reproducir(ini, fin);
+    let (t, mut imagenes, mut visto) = (Instant::now(), 0, ini);
+    while rep.en_marcha() && t.elapsed().as_secs_f64() < dura + 5.0 {
+        editor::seguir(&rep, &trozos);
+        imagenes += rep.imagen().is_some() as u32;
+        visto = visto.max(rep.pos());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let bien = !rep.en_marcha() && visto > fin - motor::SEG / 5;
+    let s = |x: i64| x as f64 / motor::SEG as f64;
+    println!("{}: llegó a {:.2} de {:.2} s en {:.2} s (dura {dura:.2}), {imagenes} imágenes", if bien { "bien" } else { "ATASCADO" }, s(visto), s(fin), t.elapsed().as_secs_f64());
+    !bien as i32
 }
 
 /// `--prueba-recuperar <carpeta>`: arregla las grabaciones que se cortaron en esa carpeta.

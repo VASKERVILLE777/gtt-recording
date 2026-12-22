@@ -368,11 +368,13 @@ fn ver(c: &Control, ruta: &Path, ctx: &Context) -> Result<()> {
                     }
                 }
                 proxima = None;
-                if let Some((t, m)) = ultima {
+                if let Some((_, m)) = ultima {
                     publicar(&m)?;
-                    c.pos.store(t, Relaxed);
-                    *bloquear(&c.marcha) = (t, Instant::now());
                 }
+                // Ese fotograma suele empezar algo antes de lo pedido, pero se sigue desde lo pedido: si no,
+                // el editor vería el cursor fuera del recorte y volvería a saltar sin fin.
+                c.pos.store(pedida, Relaxed);
+                *bloquear(&c.marcha) = (pedida, Instant::now());
                 // Si mientras tanto se pidió otra posición, se atiende esa.
                 if c.pedida.compare_exchange(pedida, -1, Relaxed, Relaxed).is_ok() {
                     c.gen_audio.fetch_add(1, Relaxed);
@@ -394,7 +396,7 @@ fn ver(c: &Control, ruta: &Path, ctx: &Context) -> Result<()> {
                         std::thread::sleep(Duration::from_nanos(((*t - va) * 100) as u64).min(Duration::from_millis(10)));
                         continue;
                     }
-                    c.pos.store(*t, Relaxed);
+                    c.pos.store((*t).max(t0), Relaxed); // nunca antes de donde se saltó
                     // Si el PC va justo se salta la imagen, pero el tiempo sigue bien.
                     if va - *t < SEG / 10
                         && let Some((_, m)) = &proxima

@@ -161,6 +161,16 @@ impl Drop for Editor {
     }
 }
 
+/// Mientras se reproduce, salta lo que no está en `trozos` y para al acabar el último.
+pub fn seguir(rep: &Reproductor, trozos: &[(i64, i64)]) {
+    let pos = rep.pos();
+    match trozos.iter().find(|(_, b)| *b > pos + SEG / 50) {
+        Some((a, _)) if pos < *a => rep.ir(*a),
+        Some(_) => {}
+        None => rep.pausar(),
+    }
+}
+
 impl Editor {
     pub fn abrir(ruta: &Path, nombre: String, juego: String, carpeta: PathBuf, ctx: &egui::Context) -> Self {
         Self {
@@ -405,12 +415,7 @@ impl Editor {
         }
         // Al reproducir se saltan los trozos quitados.
         if self.rep.en_marcha() && self.dur > 0 {
-            let pos = self.rep.pos();
-            match self.trozos().into_iter().find(|(_, b)| *b > pos + SEG / 50) {
-                Some((a, _)) if pos < a => self.rep.ir(a),
-                Some(_) => {}
-                None => self.rep.pausar(),
-            }
+            seguir(&self.rep, &self.trozos());
         }
         self.revisar_guardado();
         if self.rep.en_marcha() {
