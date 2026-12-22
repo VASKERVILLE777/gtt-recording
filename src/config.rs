@@ -1,6 +1,7 @@
 //! Ajustes del programa. Se guardan en %APPDATA%\GTT RECORDING\config.json
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 pub const DURACION_MIN: u32 = 10;
 pub const DURACION_MAX: u32 = 600;
@@ -28,6 +29,10 @@ pub struct Config {
     pub shift: bool,
     pub tecla_libre: u32, // empezar y detener la grabación manual
     pub carpeta: PathBuf,
+    pub inicio: Option<bool>, // abrirse con Windows; None = todavía no se ha preguntado
+    pub bandeja: bool,        // al cerrar la ventana, seguir junto al reloj
+    pub bandeja_vista: bool,  // ya se explicó que sigue junto al reloj
+    pub aviso_gb: u32,        // avisar cuando los clips ocupen más; 0 = nunca
     pub tam_ventana: Option<[f32; 2]>, // tamaño de la ventana del programa; None = calcularlo con la pantalla
 }
 
@@ -52,13 +57,33 @@ impl Default for Config {
             shift: false,
             tecla_libre: 0x79, // F10
             carpeta: crate::sistema::carpeta_videos().join("Mis clips"),
+            inicio: None,
+            bandeja: true,
+            bandeja_vista: false,
+            aviso_gb: 50,
             tam_ventana: None,
         }
     }
 }
 
-fn ruta(carpeta: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(carpeta).join("config.json")
+fn en_appdata(carpeta: &str, archivo: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(carpeta).join(archivo)
+}
+/// Archivo de datos del programa.
+pub fn ruta(archivo: &str) -> PathBuf {
+    en_appdata(CARPETA, archivo)
+}
+/// Escribe aparte y cambia el nombre al final: un apagón no deja el archivo a medias.
+pub fn escribir(ruta: &Path, datos: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = ruta.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let nuevo = ruta.with_extension("nuevo");
+    let mut f = std::fs::File::create(&nuevo)?;
+    f.write_all(datos)?;
+    f.sync_data()?;
+    drop(f);
+    std::fs::rename(nuevo, ruta)
 }
 const CARPETA: &str = "GTT RECORDING";
 const CARPETA_ANTIGUA: &str = "GrabadorClips"; // nombre anterior del programa
@@ -78,7 +103,7 @@ pub fn nombre(tecla: u32) -> &'static str {
 impl Config {
     pub fn cargar() -> Self {
         let mut c: Config =
-            std::fs::read(ruta(CARPETA)).or_else(|_| std::fs::read(ruta(CARPETA_ANTIGUA))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            std::fs::read(ruta("config.json")).or_else(|_| std::fs::read(en_appdata(CARPETA_ANTIGUA, "config.json"))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         c.segundos = c.segundos.clamp(DURACION_MIN, DURACION_MAX);
         c.fps = if c.fps == 30 { 30 } else { 60 };
         c.mbps = c.mbps.clamp(4, 60);
@@ -87,11 +112,11 @@ impl Config {
         c
     }
     pub fn guardar(&self) -> std::io::Result<()> {
-        let r = ruta(CARPETA);
-        if let Some(d) = r.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        std::fs::write(r, serde_json::to_vec_pretty(self)?)
+        escribir(&ruta("config.json"), &serde_json::to_vec_pretty(self)?)
+    }
+    /// ¿Se graban la voz y el sonido del PC? Entonces se guardan también en pistas separadas.
+    pub fn separar(&self) -> bool {
+        self.grabar_pc && self.mic != SIN_MIC
     }
     pub fn nombre_tecla(&self) -> String {
         let mut s = String::new();

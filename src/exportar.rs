@@ -2,7 +2,7 @@
 use crate::dibujo::{Encuadre, Trazo, rasterizar};
 use crate::guardar::{Escritor, nombre_libre};
 use crate::motor::{Formato, HZ, Paquete, SEG, bloquear};
-use crate::reproductor::{AUDIO, Info, VIDEO, con_bytes, informacion, ir_a, lector, lector_audio, siguiente};
+use crate::reproductor::{Info, Sonido, VIDEO, informacion, ir_a, lector, siguiente};
 use crate::sistema::iniciar_com;
 use crate::video::{Codificador, crear_gestor, crear_gpu, crear_reserva, error, textura_de, vista_salida};
 use std::mem::ManuallyDrop;
@@ -32,6 +32,8 @@ pub struct Pedido {
     pub alto: u32,  // 0 = sin reducir
     pub megas: u32, // peso máximo; 0 = sin límite
     pub trazos: Vec<Trazo>,
+    pub vol: [f32; 2],  // juego y voz, en los clips que los llevan por separado
+    pub separar: bool,  // guardar también el juego y la voz en sus propias pistas
 }
 
 #[derive(Default)]
@@ -78,7 +80,8 @@ fn unir_ya(rutas: &[PathBuf], destino: &Path, pr: &Progreso) -> Result<()> {
         bytes += std::fs::metadata(r).map_or(0, |m| m.len());
         trozos.push(Trozo { origen: r.clone(), ini: 0, fin: i.dur });
     }
-    let p = Pedido { trozos, carpeta: PathBuf::new(), encuadre: Encuadre::TODO, alto: 0, megas: 0, trazos: vec![] };
+    let separar = rutas.iter().any(|r| crate::mp4::separado(r));
+    let p = Pedido { trozos, carpeta: PathBuf::new(), encuadre: Encuadre::TODO, alto: 0, megas: 0, trazos: vec![], vol: [1.0; 2], separar };
     let mut f = plan(&p, &grande, bytes);
     f.bitrate = f.bitrate.max(12_000_000); // es un paso intermedio: que no pierda calidad
     codificar(&p, pr, destino, f)
@@ -262,20 +265,20 @@ impl Compositor {
 
 /// Sonido de un trozo. `ini` dice dónde cae en el resultado: la muestra del instante `t` del
 /// original va en la posición `(t - ini) * HZ / SEG`; `total` es dónde termina el trozo (en muestras).
-struct Sonido {
-    r: Option<IMFSourceReader>,
+struct Tramo {
+    r: Option<Sonido>,
     ini: i64,
     total: i64,
 }
 
 /// Los sonidos de todos los trozos, uno detrás de otro, sin huecos ni solapes.
-#[derive(Default)]
 struct Sonidos {
-    lista: std::collections::VecDeque<Sonido>,
+    vol: [f32; 2],
+    lista: std::collections::VecDeque<Tramo>,
     escrito: i64, // muestras ya entregadas
 }
 impl Sonidos {
-    fn escribir(&mut self, w: &Escritor, hasta: i64) -> Result<()> {
+    fn escribir(&mut self, w: &mut Escritor, hasta: i64) -> Result<()> {
         while self.escrito < hasta {
             let Some(s) = self.lista.front_mut() else { break };
             if self.escrito >= s.total {
@@ -283,25 +286,26 @@ impl Sonidos {
                 continue;
             }
             let tope = hasta.min(s.total);
-            let sig = match &s.r {
-                Some(r) => siguiente(r, AUDIO)?,
+            let sig = match &mut s.r {
+                Some(r) => r.siguiente(self.vol)?,
                 None => None,
             };
-            let Some((t, m)) = sig else {
+            let Some(b) = sig else {
                 // Sin sonido (o se acabó antes que la imagen): silencio hasta completar.
                 s.r = None;
                 let n = (tope - self.escrito).min(HZ / 5);
-                w.audio(&vec![0; n as usize * 2], self.escrito)?;
+                let nada = vec![0; n as usize * 2];
+                w.audio([&nada, &nada, &nada])?;
                 self.escrito += n;
                 continue;
             };
-            let datos: Vec<i16> =
-                con_bytes(&m, |d| d.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())?;
-            let pos = (t - s.ini) * HZ / SEG;
-            let quitar = (self.escrito - pos).clamp(0, datos.len() as i64 / 2);
-            let n = (datos.len() as i64 / 2 - quitar).min(s.total - self.escrito);
+            let largo = b.mezcla.len() as i64 / 2;
+            let pos = b.pos - s.ini * HZ / SEG;
+            let quitar = (self.escrito - pos).clamp(0, largo);
+            let n = (largo - quitar).min(s.total - self.escrito);
             if n > 0 {
-                w.audio(&datos[quitar as usize * 2..(quitar + n) as usize * 2], self.escrito)?;
+                let parte = quitar as usize * 2..(quitar + n) as usize * 2;
+                w.audio([&b.mezcla[parte.clone()], &b.juego[parte.clone()], &b.voz[parte]])?;
                 self.escrito += n;
             }
         }
@@ -319,7 +323,7 @@ fn codificar(p: &Pedido, pr: &Progreso, ruta: &Path, f: Formato) -> Result<()> {
         let mut comp: Option<(Compositor, (u32, u32))> = None;
         let mut capa = None;
         let mut pintados: Vec<usize> = vec![];
-        let mut sonidos = Sonidos::default();
+        let mut sonidos = Sonidos { vol: p.vol, lista: Default::default(), escrito: 0 };
         let mut escritor: Option<Escritor> = None;
         let mut listos: Vec<Paquete> = vec![];
         let cuadro = SEG / f.fps.max(1) as i64;
@@ -358,11 +362,11 @@ fn codificar(p: &Pedido, pr: &Progreso, ruta: &Path, f: Formato) -> Result<()> {
                 let Some((t, m)) = &fuente else { break };
                 let base = *primero.get_or_insert_with(|| {
                     // El sonido de este trozo arranca justo con su primera imagen.
-                    let a = lector_audio(&trozo.origen);
-                    if let Some(a) = &a {
-                        let _ = ir_a(a, *t);
+                    let mut a = Sonido::abrir(&trozo.origen);
+                    if let Some(a) = &mut a {
+                        let _ = a.ir(*t);
                     }
-                    sonidos.lista.push_back(Sonido { r: a, ini: *t - acum, total: (acum + fin - *t) * HZ / SEG });
+                    sonidos.lista.push_back(Tramo { r: a, ini: *t - acum, total: (acum + fin - *t) * HZ / SEG });
                     *t
                 });
                 let mut td = D3D11_TEXTURE2D_DESC::default();
@@ -398,7 +402,7 @@ fn codificar(p: &Pedido, pr: &Progreso, ruta: &Path, f: Formato) -> Result<()> {
                 fin_trozo = acum + *t - base + cuadro;
                 let hecho = (hecho_antes + *t - trozo.ini) as f64 / total as f64;
                 pr.mil.store((hecho * 1000.0).clamp(0.0, 999.0) as u32, Relaxed);
-                escribir(&mut listos, &mut escritor, &mut sonidos, ruta, &f, cuadro)?;
+                escribir(&mut listos, &mut escritor, &mut sonidos, ruta, &f, cuadro, p.separar)?;
             }
             // El sonido de este trozo acaba donde acabó su imagen.
             if primero.is_some()
@@ -410,9 +414,9 @@ fn codificar(p: &Pedido, pr: &Progreso, ruta: &Path, f: Formato) -> Result<()> {
             hecho_antes += trozo.fin - trozo.ini;
         }
         cod.vaciar(|p| listos.push(p))?;
-        escribir(&mut listos, &mut escritor, &mut sonidos, ruta, &f, cuadro)?;
-        let w = escritor.ok_or_else(|| error("El trozo elegido no tiene imágenes"))?;
-        sonidos.escribir(&w, acum * HZ / SEG)?;
+        escribir(&mut listos, &mut escritor, &mut sonidos, ruta, &f, cuadro, p.separar)?;
+        let mut w = escritor.ok_or_else(|| error("El trozo elegido no tiene imágenes"))?;
+        sonidos.escribir(&mut w, acum * HZ / SEG)?;
         w.terminar()
     }
 }
@@ -425,11 +429,12 @@ fn escribir(
     ruta: &Path,
     f: &Formato,
     cuadro: i64,
+    separar: bool,
 ) -> Result<()> {
     for mut q in listos.drain(..) {
         q.dur = cuadro;
         if escritor.is_none() {
-            *escritor = Some(Escritor::abrir(ruta, f, &q)?);
+            *escritor = Some(Escritor::abrir(ruta, f, &q, separar, false)?);
         }
         if let Some(w) = escritor {
             w.video(&q)?;
@@ -444,7 +449,7 @@ mod pruebas {
     use super::*;
     fn pedido(alto: u32, megas: u32, encuadre: Encuadre) -> Pedido {
         let trozos = vec![Trozo { origen: "".into(), ini: 0, fin: 30 * SEG }];
-        Pedido { trozos, carpeta: "".into(), encuadre, alto, megas, trazos: vec![] }
+        Pedido { trozos, carpeta: "".into(), encuadre, alto, megas, trazos: vec![], vol: [1.0; 2], separar: false }
     }
     #[test]
     fn medidas_y_peso() {

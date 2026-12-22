@@ -4,14 +4,18 @@
 mod actualizar;
 mod arrastre;
 mod audio;
+mod bandeja;
 mod config;
 mod dibujo;
 mod editor;
+mod etiquetas;
 mod exportar;
 mod galeria;
 mod grabacion;
 mod guardar;
+mod juego;
 mod motor;
+mod mp4;
 mod reproductor;
 mod sistema;
 mod tecla;
@@ -44,11 +48,19 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--prueba-editor") {
         std::process::exit(prueba_editor(&args[2..]));
     }
+    if args.get(1).map(String::as_str) == Some("--prueba-recuperar") {
+        std::process::exit(prueba_recuperar(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("--prueba-libre") {
         std::process::exit(prueba_libre(&args[2..]));
     }
+    // `--salir`: cierra del todo el que esté abierto, aunque esté junto al reloj.
+    if args.get(1).map(String::as_str) == Some("--salir") {
+        std::process::exit(!bandeja::cerrar_el_abierto() as i32);
+    }
     // Solo una ventana a la vez: dos se pelearían por la tecla.
     // Tras actualizarse, la versión vieja puede tardar un momento en cerrarse: se la espera.
+    let escondido = args.iter().any(|a| a == "--bandeja"); // abierto por Windows al iniciar sesión
     let espera = if args.get(1).map(String::as_str) == Some("--actualizado") { 100 } else { 0 };
     let _unico = unsafe {
         let mut intento = 0;
@@ -58,6 +70,9 @@ fn main() {
                 break m;
             }
             if intento >= espera {
+                if escondido || bandeja::mostrar_el_abierto() {
+                    return;
+                }
                 MessageBoxW(None, w!("GTT RECORDING ya está abierto."), w!("GTT RECORDING"), MB_ICONINFORMATION);
                 return;
             }
@@ -75,17 +90,27 @@ fn main() {
     })
     .join()
     .expect("no se pudo leer la configuración");
+    // Si el programa cambió de sitio o de nombre, Windows tiene que abrir el de ahora.
+    if cfg.inicio == Some(true) {
+        let _ = sistema::iniciar_con_windows(true);
+    }
     let est = Estado::nuevo(cfg);
+    let cortadas = grabacion::a_medias(&est.config().carpeta);
+    let e = est.clone();
+    std::thread::spawn(move || grabacion::recuperar(&e, cortadas));
     est.arrancar();
     let e = est.clone();
     std::thread::spawn(move || tecla::hilo(e));
-    ventana::abrir(est);
+    let e = est.clone();
+    std::thread::spawn(move || bandeja::hilo(e));
+    ventana::abrir(est, escondido);
+    bandeja::quitar();
     if actualizar::REINICIAR.load(Relaxed) {
         actualizar::relanzar();
     }
 }
 
-/// `--prueba-editor <clip> <carpeta> <desde s> <hasta s> <alto> <MB> <encuadre x,y,w,h>`: guarda una copia editada.
+/// `--prueba-editor <clip> <carpeta> <desde s> <hasta s> <alto> <MB> <encuadre x,y,w,h> [vol. juego] [vol. voz]`: guarda una copia editada.
 fn prueba_editor(a: &[String]) -> i32 {
     use dibujo::{Encuadre, Forma, Trazo};
     sistema::iniciar_com();
@@ -99,6 +124,8 @@ fn prueba_editor(a: &[String]) -> i32 {
         encuadre: Encuadre { x: e[0], y: e[1], w: e[2], h: e[3] },
         alto: n(4) as u32,
         megas: n(5) as u32,
+        vol: [a.get(7), a.get(8)].map(|v| v.and_then(|x| x.parse().ok()).unwrap_or(1.0)), // juego y voz
+        separar: false,
         trazos: vec![
             trazo(Forma::Flecha, vec![[0.35, 0.3], [0.5, 0.5]], [255, 45, 45], i64::MAX),
             trazo(Forma::Circulo, vec![[0.45, 0.35], [0.6, 0.65]], [255, 225, 0], i64::MAX),
@@ -115,6 +142,16 @@ fn prueba_editor(a: &[String]) -> i32 {
     };
     println!("{r:?} en {:?}", t.elapsed());
     r.is_err() as i32
+}
+
+/// `--prueba-recuperar <carpeta>`: arregla las grabaciones que se cortaron en esa carpeta.
+fn prueba_recuperar(a: &[String]) -> i32 {
+    let est = Estado::nuevo(Config::default());
+    let rutas = grabacion::a_medias(a.first().map_or("", |x| x).as_ref());
+    println!("a medias: {}", rutas.len());
+    grabacion::recuperar(&est, rutas);
+    println!("{}", bloquear(&est.mensaje));
+    0
 }
 
 /// `--prueba-libre <segundos> <carpeta> [volumen]`: graba a mano ese tiempo, con solo 10 s de memoria.

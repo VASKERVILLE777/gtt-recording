@@ -247,6 +247,25 @@ pub fn existe_ventana(handle: isize) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(windows::Win32::Foundation::HWND(handle as _))).as_bool() }
 }
 
+/// Hace que el programa se abra (o no) al iniciar sesión en Windows, junto al reloj.
+pub fn iniciar_con_windows(si: bool) -> std::result::Result<(), String> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
+    use windows::core::w;
+    let (clave, nombre) = (w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), w!("GTT RECORDING"));
+    let r = if si {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let orden: Vec<u16> = format!("\"{}\" --bandeja\0", exe.display()).encode_utf16().collect();
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, clave, nombre, REG_SZ.0, Some(orden.as_ptr() as _), orden.len() as u32 * 2) }
+    } else {
+        match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, clave, nombre) } {
+            ERROR_FILE_NOT_FOUND => return Ok(()),
+            r => r,
+        }
+    };
+    r.ok().map_err(|e| e.message())
+}
+
 /// Zona útil de la pantalla principal (sin la barra de tareas), en píxeles, y su escala (1.0 = 100 %).
 pub fn zona_util() -> Option<(RECT, f32)> {
     use windows::Win32::Foundation::POINT;

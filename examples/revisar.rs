@@ -1,10 +1,9 @@
 //! Comprueba un clip sin reproducirlo: `cargo run --example revisar -- clip.mp4 [imagen.bmp]`
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{GUID, HSTRING, Result};
+use windows::core::{GUID, HSTRING, Interface, Result};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
 fn tipo(mayor: &GUID, sub: &GUID) -> Result<IMFMediaType> {
     unsafe {
@@ -45,7 +44,8 @@ fn main() -> Result<()> {
         let abrir = || MFCreateSourceReaderFromURL(&HSTRING::from(&a[1]), at.as_ref());
 
         let r = abrir()?;
-        r.SetStreamSelection(AUDIO, false)?;
+        r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        r.SetStreamSelection(VIDEO, true)?;
         r.SetCurrentMediaType(VIDEO, None, &tipo(&MFMediaType_Video, &MFVideoFormat_RGB32)?)?;
         let t = r.GetCurrentMediaType(VIDEO)?;
         let tam = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
@@ -69,19 +69,35 @@ fn main() -> Result<()> {
         })?;
         println!("video {w}x{h}: {n} fotogramas, de {:.3} a {:.3} s, hueco máximo {:.1} ms", primero as f64 / 1e7, ultimo as f64 / 1e7, max as f64 / 1e4);
 
-        let r = abrir()?;
-        r.SetStreamSelection(VIDEO, false)?;
-        r.SetCurrentMediaType(AUDIO, None, &tipo(&MFMediaType_Audio, &MFAudioFormat_PCM)?)?;
-        let (mut pico, mut suma, mut k) = (0i32, 0f64, 0u64);
-        leer(&r, AUDIO, |_, d| {
-            for s in d.chunks_exact(2) {
-                let x = i16::from_le_bytes([s[0], s[1]]) as i32;
-                pico = pico.max(x.abs());
-                suma += (x as f64).powi(2);
-                k += 1;
-            }
-        })?;
-        println!("audio: {:.3} s, pico {:.4}, media {:.5}", k as f64 / 96000.0, pico as f64 / 32768.0, (suma / k.max(1) as f64).sqrt() / 32768.0);
+        // Cómo ve Windows las pistas: posición, número en el archivo y si es de las que suenan por defecto.
+        let mut p = std::ptr::null_mut();
+        r.GetServiceForStream(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &GUID::zeroed(), &IMFMediaSource::IID, &mut p)?;
+        let d = IMFMediaSource::from_raw(p).CreatePresentationDescriptor()?;
+        for i in 0..d.GetStreamDescriptorCount()? {
+            let (mut puesta, mut s) = (Default::default(), None);
+            d.GetStreamDescriptorByIndex(i, &mut puesta, &mut s)?;
+            println!("posición {i}: pista {}, por defecto {}", s.unwrap().GetStreamIdentifier()?, puesta.as_bool());
+        }
+
+        // Todas las pistas de sonido: la mezcla y, si las hay, el juego y la voz.
+        let es_audio = |i: u32| Some(r.GetNativeMediaType(i, 0).ok()?.GetMajorType().ok()? == MFMediaType_Audio);
+        for i in (0..16).map_while(|i| Some((i, es_audio(i)?))).filter(|x| x.1).map(|x| x.0) {
+            let r = abrir()?;
+            r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            r.SetStreamSelection(i, true)?;
+            r.SetCurrentMediaType(i, None, &tipo(&MFMediaType_Audio, &MFAudioFormat_PCM)?)?;
+            let (mut pico, mut suma, mut k) = (0i32, 0f64, 0u64);
+            leer(&r, i, |_, d| {
+                for s in d.chunks_exact(2) {
+                    let x = i16::from_le_bytes([s[0], s[1]]) as i32;
+                    pico = pico.max(x.abs());
+                    suma += (x as f64).powi(2);
+                    k += 1;
+                }
+            })?;
+            let media = (suma / k.max(1) as f64).sqrt() / 32768.0;
+            println!("audio (pista {i}): {:.3} s, pico {:.4}, media {media:.5}", k as f64 / 96000.0, pico as f64 / 32768.0);
+        }
 
         if let (Some(dest), false) = (a.get(2), imagen.is_empty()) {
             // BMP reducido a un tercio.

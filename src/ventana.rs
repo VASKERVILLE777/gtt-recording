@@ -1,8 +1,10 @@
 //! La ventana: ajustes a la izquierda y clips guardados a la derecha.
 use crate::actualizar::{self, Fase};
 use crate::arrastre;
+use crate::bandeja;
 use crate::config::{self, Config, DURACION_MAX, DURACION_MIN, SIN_MIC, TECLAS};
 use crate::editor::Editor;
+use crate::etiquetas;
 use crate::exportar;
 use crate::galeria::{self, Clip, Lista};
 use crate::grabacion;
@@ -19,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAK, DWMWA_TEXT_COLOR, DwmSetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
@@ -140,6 +142,15 @@ fn boton_riel(ui: &mut egui::Ui, icono: &str, texto: &str, activo: bool) -> egui
     if activo { resp } else { resp.on_hover_cursor(CursorIcon::PointingHand) }
 }
 
+/// Qué clips se enseñan y en qué orden.
+#[derive(Default)]
+struct Filtro {
+    texto: String,
+    juego: Option<String>, // vacío = los que no tienen juego
+    favoritos: bool,
+    por_peso: bool,
+}
+
 struct Ventana {
     est: Arc<Estado>,
     cfg: Config,
@@ -158,6 +169,10 @@ struct Ventana {
     pestana: usize,          // pestaña de ajustes abierta: Clip, Audio o Vídeo
     vista: Option<(TextureHandle, u64)>, // vista previa y el número de su miniatura
     actualizacion: actualizar::Compartido, // versión nueva en GitHub, si la hay
+    filtro: Filtro,
+    poner_juego: Option<(Vec<PathBuf>, String)>, // clips a los que se les está escribiendo el juego
+    escondida: bool, // cerrada: el programa sigue junto al reloj
+    tapada: Option<HWND>, // recién abierta por Windows: invisible hasta que se esconda de verdad
     luego: bool,                           // se eligió «Más tarde»: no se vuelve a preguntar hasta reabrir
 }
 
@@ -177,7 +192,8 @@ fn tam_inicial(guardado: Option<[f32; 2]>) -> [f32; 2] {
 const MIN_W: f32 = 820.0;
 const MIN_H: f32 = 420.0;
 
-pub fn abrir(est: Arc<Estado>) {
+/// `escondido`: sin enseñar la ventana, solo el icono junto al reloj.
+pub fn abrir(est: Arc<Estado>, escondido: bool) {
     let tam = tam_inicial(est.config().tam_ventana);
     let op = eframe::NativeOptions {
         // Sin el icono de egui: el nuestro se pone en «vestir_ventana».
@@ -196,7 +212,13 @@ pub fn abrir(est: Arc<Estado>) {
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             tema(&cc.egui_ctx);
-            vestir_ventana(cc);
+            let asa = vestir_ventana(cc);
+            let _ = bandeja::VENTANA.set(cc.egui_ctx.clone());
+            // eframe siempre enseña la ventana al empezar: se tapa para que no se vea ni un parpadeo.
+            let tapada = asa.filter(|_| escondido);
+            if let Some(h) = tapada {
+                tapar(h, true);
+            }
             let clips = galeria::arrancar(e.clone());
             let mut v = Ventana {
                 cfg: e.config(),
@@ -217,6 +239,10 @@ pub fn abrir(est: Arc<Estado>) {
                 vista: None,
                 actualizacion: actualizar::buscar(),
                 luego: false,
+                filtro: Filtro::default(),
+                poner_juego: None,
+                escondida: false,
+                tapada,
             };
             v.releer();
             limpiar_temporales();
@@ -236,15 +262,15 @@ pub fn abrir(est: Arc<Estado>) {
 }
 
 /// Barra de título oscura con el nombre legible, y el icono del .exe en su tamaño exacto.
-fn vestir_ventana(cc: &eframe::CreationContext<'_>) {
-    let Ok(RawWindowHandle::Win32(w)) = cc.window_handle().map(|h| h.as_raw()) else { return };
+fn vestir_ventana(cc: &eframe::CreationContext<'_>) -> Option<HWND> {
+    let Ok(RawWindowHandle::Win32(w)) = cc.window_handle().map(|h| h.as_raw()) else { return None };
     let ventana = HWND(w.hwnd.get() as _);
     unsafe {
         // Sin esto Windows puede pintarla clara y el nombre, que es blanco, no se ve.
         for (que, color) in [(DWMWA_CAPTION_COLOR, 0x0017191Bu32), (DWMWA_TEXT_COLOR, 0x00E2EAF0), (DWMWA_BORDER_COLOR, 0x00292E32)] {
             let _ = DwmSetWindowAttribute(ventana, que, &color as *const _ as _, 4);
         }
-        let Ok(modulo) = GetModuleHandleW(None) else { return };
+        let Ok(modulo) = GetModuleHandleW(None) else { return Some(ventana) };
         for (tipo, ancho) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
             let n = GetSystemMetrics(ancho);
             if let Ok(i) = LoadImageW(Some(modulo.into()), PCWSTR(1 as _), IMAGE_ICON, n, n, LR_DEFAULTCOLOR) {
@@ -252,10 +278,55 @@ fn vestir_ventana(cc: &eframe::CreationContext<'_>) {
             }
         }
     }
+    Some(ventana)
+}
+
+fn tapar(ventana: HWND, si: bool) {
+    let v = si as i32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(ventana, DWMWA_CLOAK, &v as *const _ as _, 4);
+    }
 }
 
 impl eframe::App for Ventana {
+    /// Se llama también con la ventana escondida.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        use egui::ViewportCommand as Orden;
+        if bandeja::SALIR.load(Relaxed) {
+            ctx.send_viewport_cmd(Orden::Close);
+            return;
+        }
+        let actualizando = actualizar::REINICIAR.load(Relaxed);
+        let cerrar = ctx.input(|i| i.viewport().close_requested());
+        if cerrar && !actualizando && self.cfg.bandeja && !self.escondida {
+            ctx.send_viewport_cmd(Orden::CancelClose);
+            self.esconder(ctx);
+            if !self.cfg.bandeja_vista {
+                self.cfg.bandeja_vista = true;
+                bandeja::globo("GTT sigue grabando", "Está aquí, junto al reloj. Para cerrarlo del todo: clic derecho y Salir.");
+            }
+            self.aplicar();
+        }
+        if bandeja::ABRIR.swap(false, Relaxed) {
+            if let Some(h) = self.tapada.take() {
+                tapar(h, false);
+            }
+            self.escondida = false;
+            self.releer();
+            ctx.send_viewport_cmd(Orden::Visible(true));
+            ctx.send_viewport_cmd(Orden::Minimized(false));
+            ctx.send_viewport_cmd(Orden::Focus);
+            ctx.request_repaint();
+        } else if self.tapada.is_some() && !self.escondida && ctx.cumulative_frame_nr() > 0 {
+            self.esconder(ctx); // primer fotograma ya pintado: ahora sí se puede esconder
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        // Escondida no se dibuja nada ni se pide otro fotograma: así no gasta mientras juegas.
+        if self.escondida {
+            return;
+        }
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         if let Some(e) = &mut self.editor {
             if e.ui(ui) {
@@ -271,6 +342,7 @@ impl eframe::App for Ventana {
             return;
         }
         self.preguntar_actualizacion(ui.ctx());
+        self.preguntar_inicio(ui.ctx());
         // Se recuerda el tamaño de la ventana para abrirla igual la próxima vez.
         if let Some(r) = ui.ctx().input(|i| i.viewport().inner_rect) {
             let t = [r.width().round(), r.height().round()];
@@ -331,6 +403,14 @@ fn medidor(ui: &mut egui::Ui, f: &Fuente) {
 }
 
 impl Ventana {
+    fn esconder(&mut self, ctx: &egui::Context) {
+        self.escondida = true;
+        if let Some(e) = &self.editor {
+            e.pausar();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
     fn releer(&mut self) {
         self.revisado = Instant::now();
         self.monitores = sistema::monitores();
@@ -584,6 +664,24 @@ impl Ventana {
                 self.releer();
             }
         });
+        let c = &mut self.cfg;
+        ui.horizontal(|ui| {
+            ui.label("Avisar si ocupan más de");
+            let texto = |g: u32| if g == 0 { "No avisar".to_string() } else { format!("{g} GB") };
+            egui::ComboBox::from_id_salt("aviso_gb").selected_text(texto(c.aviso_gb)).width(90.0).show_ui(ui, |ui| {
+                for g in [10, 25, 50, 100, 200, 500, 0] {
+                    ui.selectable_value(&mut c.aviso_gb, g, texto(g));
+                }
+            });
+        });
+
+        titulo(ui, "Siempre listo");
+        let mut inicio = c.inicio == Some(true);
+        if ui.checkbox(&mut inicio, "Iniciar con Windows").on_hover_text("Se abre junto al reloj, sin enseñar la ventana").changed() {
+            self.elegir_inicio(inicio);
+        }
+        ui.checkbox(&mut self.cfg.bandeja, "Al cerrar, seguir junto al reloj")
+            .on_hover_text("La repetición sigue activa. Para cerrar del todo: clic derecho en el icono y Salir.");
     }
 
     fn pestana_audio(&mut self, ui: &mut egui::Ui) {
@@ -811,8 +909,10 @@ fn acortar(t: &str, max: usize) -> String {
 
 impl Ventana {
     fn galeria(&mut self, ui: &mut egui::Ui) {
-        let clips = bloquear(&self.clips).clone();
-        self.miniaturas.retain(|r, _| clips.iter().any(|c| c.ruta == *r));
+        let todos = bloquear(&self.clips).clone();
+        self.miniaturas.retain(|r, _| todos.iter().any(|c| c.ruta == *r));
+        // Solo cuentan los que se ven: así nunca se borra algo elegido que esté oculto por el filtro.
+        let clips = self.filtrar(&todos);
         self.elegidos.retain(|r| clips.iter().any(|c| c.ruta == *r));
         if let Some(e) = bloquear(&arrastre::FALLO).take() {
             *bloquear(&self.est.mensaje) = e;
@@ -832,10 +932,13 @@ impl Ventana {
             self.elegidos.clear();
         }
         self.confirmar_borrado(ui.ctx());
+        self.escribir_juego(ui.ctx());
 
         ui.horizontal(|ui| {
             ui.label(fuerte("Tus clips", 24.0).color(CREMA));
-            ui.label(RichText::new(clips.len().to_string()).size(16.0).color(SUAVE));
+            let cuantos = if clips.len() == todos.len() { clips.len().to_string() } else { format!("{} de {}", clips.len(), todos.len()) };
+            ui.label(RichText::new(cuantos).size(16.0).color(SUAVE));
+            ui.label(RichText::new(format!("· {}", galeria::tam_texto(clips.iter().map(|c| c.bytes).sum()))).size(13.0).color(SUAVE));
             match self.elegidos.len() {
                 0 => {}
                 1 => drop(ui.label(RichText::new("· 1 seleccionado").size(13.0).color(AMBAR))),
@@ -851,7 +954,30 @@ impl Ventana {
         if !m.is_empty() {
             ui.label(RichText::new(m).size(12.5).color(AMBAR));
         }
+        let bytes: u64 = todos.iter().map(|c| c.bytes).sum();
+        if galeria::demasiado(bytes, self.cfg.aviso_gb) {
+            ui.horizontal_wrapped(|ui| {
+                let t = format!("⚠  Tus clips ocupan {} (avisar desde {} GB).", galeria::tam_texto(bytes), self.cfg.aviso_gb);
+                ui.label(RichText::new(t).size(12.5).color(ROJO));
+                if !self.filtro.por_peso && ui.button("Ver los más pesados").clicked() {
+                    self.filtro = Filtro { por_peso: true, ..Default::default() };
+                }
+            });
+        }
+        if !todos.is_empty() {
+            self.barra_filtro(ui, &todos);
+        }
         ui.add_space(8.0);
+        if clips.is_empty() && !todos.is_empty() {
+            ui.add_space(60.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Ningún clip coincide").size(16.0).strong());
+                if ui.button("Ver todos").clicked() {
+                    self.filtro = Filtro::default();
+                }
+            });
+            return;
+        }
         if clips.is_empty() {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
@@ -880,6 +1006,7 @@ impl Ventana {
         let alto = (ancho * 9.0 / 16.0).round();
         let (zona, r) = ui.allocate_exact_size(vec2(ancho, alto + 48.0), Sense::click_and_drag());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Clip {}", c.titulo)));
+        let estrella = Rect::from_center_size([zona.max.x - 16.0, zona.min.y + 16.0].into(), vec2(26.0, 26.0));
         if ui.is_rect_visible(zona) {
             let elegido = self.elegidos.contains(&c.ruta);
             let p = ui.painter().with_clip_rect(zona.expand(4.0).intersect(ui.clip_rect()));
@@ -909,7 +1036,20 @@ impl Ventana {
             let x = zona.min.x + 2.0;
             let max = (ancho / 7.5) as usize;
             p.text([x, foto.max.y + 9.0].into(), Align2::LEFT_TOP, acortar(&c.titulo, max), FontId::new(13.5, negrita()), CREMA);
-            p.text([x, foto.max.y + 28.0].into(), Align2::LEFT_TOP, &c.detalle, FontId::proportional(12.0), SUAVE);
+            let e = etiquetas::de(&c.ruta);
+            let detalle = if e.juego.is_empty() { c.detalle.clone() } else { format!("{} · {}", e.juego, c.detalle) };
+            p.text([x, foto.max.y + 28.0].into(), Align2::LEFT_TOP, acortar(&detalle, (ancho / 6.2) as usize), FontId::proportional(12.0), SUAVE);
+            // Estrella de favorito: siempre visible si lo es; si no, al pasar por encima.
+            let s = ui.interact(estrella, r.id.with("favorito"), Sense::click());
+            if e.favorito || r.hovered() || s.hovered() {
+                p.circle_filled(estrella.center(), 12.0, Color32::from_black_alpha(150));
+                let color = if e.favorito { AMBAR } else { Color32::from_white_alpha(if s.hovered() { 230 } else { 140 }) };
+                p.text(estrella.center(), Align2::CENTER_CENTER, "★", FontId::proportional(15.0), color);
+            }
+            let ayuda = if e.favorito { "Quitar de favoritos" } else { "Añadir a favoritos" };
+            if s.on_hover_text(ayuda).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                etiquetas::poner_favorito(std::slice::from_ref(&c.ruta), !e.favorito);
+            }
         }
         // Arrastrar uno que ya estaba elegido se lleva todos los elegidos; si no, solo ese.
         if r.drag_started_by(egui::PointerButton::Primary) {
@@ -982,6 +1122,8 @@ impl Ventana {
                     let n = rutas.len();
                     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
                     let destino = std::env::temp_dir().join(format!("gtt-unido-{nanos}.mp4"));
+                    let juego = etiquetas::de(&rutas[0]).juego;
+                    etiquetas::poner_juego(std::slice::from_ref(&destino), &juego);
                     self.union = Some((exportar::unir(rutas, destino), n));
                     ui.close();
                 }
@@ -989,6 +1131,7 @@ impl Ventana {
                     self.copiar(&self.elegidos.clone());
                     ui.close();
                 }
+                self.menu_etiquetas(ui, &self.elegidos.clone());
                 ui.separator();
                 if ui.button(RichText::new(format!("Eliminar los {n} clips")).color(ROJO)).clicked() {
                     self.borrar = self.elegidos.clone();
@@ -1007,6 +1150,7 @@ impl Ventana {
                     self.copiar(std::slice::from_ref(&c.ruta));
                     ui.close();
                 }
+                self.menu_etiquetas(ui, std::slice::from_ref(&c.ruta));
                 if ui.button("Mostrar en la carpeta").clicked() {
                     let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", c.ruta.display())).spawn();
                     ui.close();
@@ -1028,7 +1172,9 @@ impl Ventana {
             self.union = None;
             match r {
                 Ok(ruta) => {
-                    let e = Editor::abrir(&ruta, format!("{n} clips unidos"), self.cfg.carpeta.clone(), ui.ctx());
+                    let juego = etiquetas::de(&ruta).juego;
+                    etiquetas::poner_juego(std::slice::from_ref(&ruta), ""); // era solo para llegar hasta aquí
+                    let e = Editor::abrir(&ruta, format!("{n} clips unidos"), juego, self.cfg.carpeta.clone(), ui.ctx());
                     self.editor = Some(e);
                     self.temporal = Some(ruta);
                 }
@@ -1055,7 +1201,7 @@ impl Ventana {
     }
 
     fn editar(&mut self, c: &Clip, ctx: &egui::Context) {
-        let e = Editor::abrir(&c.ruta, c.titulo.clone(), self.cfg.carpeta.clone(), ctx);
+        let e = Editor::abrir(&c.ruta, c.titulo.clone(), etiquetas::de(&c.ruta).juego, self.cfg.carpeta.clone(), ctx);
         self.editor = Some(e);
     }
 
@@ -1185,5 +1331,176 @@ impl Ventana {
                 }
             }
         }
+    }
+}
+
+impl Ventana {
+    /// La primera vez que se abre: ¿que se inicie solo? Graba la pantalla, así que se pregunta antes.
+    fn preguntar_inicio(&mut self, ctx: &egui::Context) {
+        if self.cfg.inicio.is_some() || (!self.luego && !matches!(*bloquear(&self.actualizacion), Fase::Nada)) {
+            return;
+        }
+        let mut respuesta = None;
+        egui::Modal::new(egui::Id::unique("inicio")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(fuerte("¿Abrir GTT al iniciar Windows?", 18.0).color(AMBAR));
+            ui.label("Se quedará junto al reloj con la repetición activa, para que no pierdas una jugada por olvidar abrirlo.");
+            ui.add_space(4.0);
+            ui.label(RichText::new("Grabará la pantalla en memoria desde que enciendas el PC. Puedes cambiarlo cuando quieras en la pestaña Clip.").size(12.0).color(SUAVE));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let b = egui::Button::new(fuerte("Sí, iniciar con Windows", 14.0).color(TINTA)).fill(AMBAR).stroke(Stroke::NONE);
+                if ui.add(b).clicked() {
+                    respuesta = Some(true);
+                }
+                if ui.button("No, gracias").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    respuesta = Some(false);
+                }
+            });
+        });
+        if let Some(si) = respuesta {
+            self.elegir_inicio(si);
+        }
+    }
+
+    fn elegir_inicio(&mut self, si: bool) {
+        match sistema::iniciar_con_windows(si) {
+            Ok(()) => self.cfg.inicio = Some(si),
+            Err(e) => {
+                self.cfg.inicio = Some(self.cfg.inicio.unwrap_or(false));
+                *bloquear(&self.est.mensaje) = format!("No se pudo cambiar el inicio con Windows: {e}");
+            }
+        }
+    }
+
+    fn filtrar(&self, todos: &[Arc<Clip>]) -> Vec<Arc<Clip>> {
+        let f = &self.filtro;
+        let busca = simple(&f.texto);
+        let mut v: Vec<Arc<Clip>> = todos
+            .iter()
+            .filter(|c| {
+                let e = etiquetas::de(&c.ruta);
+                let nombre = c.ruta.file_stem().unwrap_or_default().to_string_lossy();
+                let texto = simple(&format!("{} {} {} {nombre}", c.titulo, e.juego, c.detalle));
+                (!f.favoritos || e.favorito)
+                    && f.juego.as_ref().is_none_or(|j| *j == e.juego)
+                    && busca.split_whitespace().all(|p| texto.contains(p))
+            })
+            .cloned()
+            .collect();
+        if f.por_peso {
+            v.sort_by_key(|c| std::cmp::Reverse(c.bytes));
+        }
+        v
+    }
+
+    /// Buscador, juego, favoritos y orden.
+    fn barra_filtro(&mut self, ui: &mut egui::Ui, todos: &[Arc<Clip>]) {
+        let juegos = juegos_de(todos);
+        // Si se borró el último clip de ese juego, se vuelve a enseñar todo.
+        if self.filtro.juego.as_ref().is_some_and(|j| !juegos.iter().any(|x| x.0 == *j)) {
+            self.filtro.juego = None;
+        }
+        let f = &mut self.filtro;
+        let nombre = |j: &str| if j.is_empty() { "Sin juego".to_string() } else { acortar(j, 24) };
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut f.texto).hint_text("🔍  Buscar").desired_width(130.0));
+            let puesto = f.juego.as_ref().map_or("Todos los juegos".into(), |j| nombre(j));
+            egui::ComboBox::from_id_salt("juego").selected_text(puesto).show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.juego, None, format!("Todos los juegos ({})", todos.len()));
+                for (j, n) in &juegos {
+                    ui.selectable_value(&mut f.juego, Some(j.clone()), format!("{} ({n})", nombre(j)));
+                }
+            });
+            ui.toggle_value(&mut f.favoritos, "★ Favoritos");
+            let orden = if f.por_peso { "Más pesados" } else { "Recientes" };
+            egui::ComboBox::from_id_salt("orden").selected_text(orden).width(100.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.por_peso, false, "Recientes");
+                ui.selectable_value(&mut f.por_peso, true, "Más pesados");
+            });
+        });
+    }
+
+    /// Favorito y juego, en el menú del clic derecho.
+    fn menu_etiquetas(&mut self, ui: &mut egui::Ui, rutas: &[PathBuf]) {
+        let todos = rutas.iter().all(|r| etiquetas::de(r).favorito);
+        if ui.button(if todos { "Quitar de favoritos" } else { "Añadir a favoritos" }).clicked() {
+            etiquetas::poner_favorito(rutas, !todos);
+            ui.close();
+        }
+        ui.menu_button("Juego", |ui| {
+            let clips = bloquear(&self.clips).clone();
+            let actual = etiquetas::de(&rutas[0]).juego;
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for (j, _) in juegos_de(&clips).iter().filter(|j| !j.0.is_empty()) {
+                    if ui.selectable_label(*j == actual, j).clicked() {
+                        etiquetas::poner_juego(rutas, j);
+                        ui.close();
+                    }
+                }
+            });
+            if ui.button("Otro…").clicked() {
+                self.poner_juego = Some((rutas.to_vec(), actual));
+                ui.close();
+            }
+        });
+    }
+
+    /// Cuadro para escribir a mano el juego de los clips elegidos.
+    fn escribir_juego(&mut self, ctx: &egui::Context) {
+        let Some((rutas, texto)) = &mut self.poner_juego else { return };
+        let mut cerrar = false;
+        egui::Modal::new(egui::Id::unique("escribir_juego")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.label(fuerte("¿De qué juego es?", 17.0).color(AMBAR));
+            let r = ui.add(egui::TextEdit::singleline(texto).hint_text("Déjalo vacío para quitarlo").char_limit(40).desired_width(f32::INFINITY));
+            if ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Guardar").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    etiquetas::poner_juego(rutas, texto);
+                    cerrar = true;
+                }
+                cerrar |= ui.button("Cancelar").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+        });
+        if cerrar {
+            self.poner_juego = None;
+        }
+    }
+}
+
+/// Juegos que hay entre esos clips y cuántos tiene cada uno, de más a menos.
+fn juegos_de(clips: &[Arc<Clip>]) -> Vec<(String, usize)> {
+    let mut n: HashMap<String, usize> = HashMap::new();
+    for c in clips {
+        *n.entry(etiquetas::de(&c.ruta).juego).or_default() += 1;
+    }
+    let mut v: Vec<_> = n.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v
+}
+
+/// Minúsculas y sin acentos, para buscar.
+fn simple(t: &str) -> String {
+    let sin = |c: char| match c {
+        'á' => 'a',
+        'é' => 'e',
+        'í' => 'i',
+        'ó' => 'o',
+        'ú' | 'ü' => 'u',
+        c => c,
+    };
+    t.to_lowercase().chars().map(sin).collect()
+}
+
+#[cfg(test)]
+mod pruebas {
+    #[test]
+    fn busca_sin_acentos() {
+        assert_eq!(super::simple("Grabación ÚTIL"), "grabacion util");
     }
 }

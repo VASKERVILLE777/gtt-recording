@@ -97,6 +97,7 @@ pub struct Estado {
     pub libre_bytes: AtomicU64,
     pub aviso: Mutex<Option<(String, Instant)>>, // mensaje sobre la pantalla
     pub mensaje: Mutex<String>,                  // mensaje en la ventana
+    pub juegos: Mutex<VecDeque<(i64, Arc<str>)>>, // qué programa estaba delante en cada segundo
     pub vista_pedida: AtomicBool,                // la ventana está mostrando la vista previa
     pub vista: Mutex<Vista>,                     // última miniatura de lo que se graba
 }
@@ -137,6 +138,7 @@ impl Estado {
             libre_bytes: Default::default(),
             aviso: Default::default(),
             mensaje: Default::default(),
+            juegos: Default::default(),
             vista_pedida: Default::default(),
             vista: Default::default(),
         })
@@ -161,6 +163,7 @@ impl Estado {
             std::thread::Builder::new().name(nombre.into()).spawn(move || f(e)).expect("no se pudo crear un hilo");
         };
         hilo("video", crate::video::hilo);
+        hilo("juego", crate::juego::hilo);
         hilo("mic", |e| crate::audio::hilo(e, false));
         hilo("pc", |e| crate::audio::hilo(e, true));
     }

@@ -2,7 +2,7 @@
 use crate::motor::{Estado, SEG, bloquear};
 use eframe::egui::ColorImage;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::SIZE;
@@ -17,6 +17,7 @@ pub struct Clip {
     pub titulo: String,
     pub detalle: String,
     pub imagen: Option<ColorImage>,
+    pub bytes: u64,
     fecha: SystemTime,
     intentos: u32,
 }
@@ -40,16 +41,7 @@ pub fn arrancar(est: Arc<Estado>) -> Lista {
 }
 
 fn revisar(est: &Estado, lista: &Lista) {
-    let mut archivos: Vec<(PathBuf, SystemTime, u64)> = std::fs::read_dir(est.config().carpeta)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            n.ends_with(".mp4") && !n.ends_with(".guardando.mp4")
-        })
-        .filter_map(|e| e.metadata().ok().and_then(|m| Some((e.path(), m.modified().ok()?, m.len()))))
-        .collect();
+    let mut archivos = clips_en(&est.config().carpeta);
     archivos.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
     let antes = bloquear(lista).clone();
@@ -93,9 +85,45 @@ fn leer(ruta: &Path, fecha: SystemTime, bytes: u64, intentos: u32) -> Clip {
             None => format!("{tipo}{megas}"),
         },
         imagen: item.and_then(|i| miniatura(&i).ok().flatten()),
+        bytes,
         fecha,
         intentos,
     }
+}
+
+/// «23,4 GB»
+pub fn tam_texto(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb < 1000.0 { format!("{mb:.0} MB") } else { format!("{:.1} GB", mb / 1024.0).replace('.', ",") }
+}
+
+/// ¿Pasan del límite que se eligió en los ajustes?
+pub fn demasiado(bytes: u64, aviso_gb: u32) -> bool {
+    aviso_gb > 0 && bytes > (aviso_gb as u64) << 30
+}
+
+/// Tras guardar algo: si los clips ya ocupan demasiado, avisa junto al reloj (una vez por sesión).
+pub fn avisar_espacio(est: &Estado) {
+    static HECHO: AtomicBool = AtomicBool::new(false);
+    let c = est.config();
+    let bytes = clips_en(&c.carpeta).iter().map(|a| a.2).sum();
+    if demasiado(bytes, c.aviso_gb) && !HECHO.swap(true, Relaxed) {
+        crate::bandeja::globo("Tus clips ocupan mucho", &format!("Ya son {}. Abre GTT para borrar los que no quieras.", tam_texto(bytes)));
+    }
+}
+
+/// Vídeos terminados de la carpeta: ruta, fecha y tamaño.
+fn clips_en(carpeta: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
+    std::fs::read_dir(carpeta)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n.ends_with(".mp4") && !n.ends_with(".guardando.mp4")
+        })
+        .filter_map(|e| e.metadata().ok().and_then(|m| Some((e.path(), m.modified().ok()?, m.len()))))
+        .collect()
 }
 
 /// «Clip 2026-12-10 01-27-43» → «10/12/2026 · 01:27». Si lo renombraste, deja tu nombre.
@@ -148,7 +176,13 @@ fn miniatura(item: &IShellItem2) -> Result<Option<ColorImage>> {
 
 #[cfg(test)]
 mod pruebas {
-    use super::titulo;
+    use super::*;
+    #[test]
+    fn tamanos() {
+        assert_eq!(tam_texto(300 << 20), "300 MB");
+        assert_eq!(tam_texto(24_000 << 20), "23,4 GB");
+        assert!(demasiado(11 << 30, 10) && !demasiado(9 << 30, 10) && !demasiado(1 << 50, 0));
+    }
     #[test]
     fn titulos() {
         assert_eq!(titulo("Clip 2026-12-10 01-27-43"), "10/12/2026 · 01:27");

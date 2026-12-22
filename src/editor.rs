@@ -47,6 +47,7 @@ struct Edicion {
     aspecto: Option<f32>,
     alto: u32,
     megas: u32,
+    vol: [f32; 2],
 }
 
 /// Lo que se está arrastrando en la línea de tiempo.
@@ -99,6 +100,9 @@ pub struct Editor {
     alto: u32,
     megas: u32,
     silencio: bool,
+    separado: bool, // el clip lleva el juego y la voz en pistas distintas
+    vol: [f32; 2],  // volumen del juego y de la voz
+    juego: String,  // se copia al clip editado
     progreso: Option<Arc<Progreso>>,
     mensaje: Option<(bool, String)>,
     salir_sin_guardar: bool,
@@ -158,7 +162,7 @@ impl Drop for Editor {
 }
 
 impl Editor {
-    pub fn abrir(ruta: &Path, nombre: String, carpeta: PathBuf, ctx: &egui::Context) -> Self {
+    pub fn abrir(ruta: &Path, nombre: String, juego: String, carpeta: PathBuf, ctx: &egui::Context) -> Self {
         Self {
             ruta: ruta.into(),
             nombre,
@@ -190,6 +194,9 @@ impl Editor {
             alto: 0,
             megas: 0,
             silencio: false,
+            separado: crate::mp4::separado(ruta),
+            vol: [1.0; 2],
+            juego,
             progreso: None,
             mensaje: None,
             salir_sin_guardar: false,
@@ -214,12 +221,15 @@ impl Editor {
             aspecto: self.aspecto,
             alto: self.alto,
             megas: self.megas,
+            vol: self.vol,
         }
     }
 
     fn poner(&mut self, e: Edicion) {
         (self.ini, self.fin, self.cortes, self.quitados) = (e.ini, e.fin, e.cortes, e.quitados);
         (self.trazos, self.encuadre, self.aspecto, self.alto, self.megas) = (e.trazos, e.encuadre, e.aspecto, e.alto, e.megas);
+        self.vol = e.vol;
+        self.rep.volumen(self.vol);
         self.rep.fijar_fin(self.fin);
         self.cambios = true;
         self.seleccion = None;
@@ -367,7 +377,14 @@ impl Editor {
             alto: self.alto,
             megas: self.megas,
             trazos: self.trazos.clone(),
+            vol: self.vol,
+            separar: false,
         }
+    }
+
+    /// Detiene la reproducción (al esconder la ventana).
+    pub fn pausar(&self) {
+        self.rep.pausar();
     }
 
     /// Dibuja el editor. Devuelve `true` cuando hay que cerrarlo.
@@ -478,6 +495,7 @@ impl Editor {
         self.mensaje = Some(match r {
             Ok(ruta) => {
                 self.cambios = false;
+                crate::etiquetas::poner_juego(std::slice::from_ref(&ruta), &self.juego);
                 let mb = std::fs::metadata(&ruta).map_or(0.0, |m| m.len() as f64 / 1e6);
                 (true, format!("Guardado ({mb:.1} MB). Ya está en «Tus clips»."))
             }
@@ -918,6 +936,29 @@ impl Editor {
                     self.trazos.clear();
                 }
             });
+            ui.separator();
+
+            titulo(ui, "Sonido");
+            if self.separado {
+                let antes = self.vol;
+                let pct = |n: f64, _: std::ops::RangeInclusive<usize>| format!("{:.0} %", n * 100.0);
+                for (v, n) in self.vol.iter_mut().zip(["Juego", "Mi voz"]) {
+                    ui.horizontal(|ui| {
+                        let mut suena = *v > 0.0;
+                        if ui.checkbox(&mut suena, "").on_hover_text("Quitar o poner").changed() {
+                            *v = if suena { 1.0 } else { 0.0 };
+                        }
+                        ui.spacing_mut().slider_width = (ui.available_width() - 115.0).max(60.0);
+                        ui.add(egui::Slider::new(v, 0.0..=2.0).text(n).custom_formatter(pct));
+                    });
+                }
+                if antes != self.vol {
+                    self.rep.volumen(self.vol);
+                    self.cambios = true;
+                }
+            } else {
+                ui.label(RichText::new("En este clip la voz y el juego van juntos. En los que grabes desde la 1.0.10 podrás ajustarlos por separado.").weak().size(12.0));
+            }
             ui.separator();
 
             titulo(ui, "Encuadre");

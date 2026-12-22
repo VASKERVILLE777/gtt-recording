@@ -430,7 +430,20 @@ impl Codificador {
             let datos: Arc<[u8]> = std::slice::from_raw_parts(p, n as usize).into();
             buf.Unlock()?;
             let clave = m.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+            // Algunas tarjetas dan la cabecera aparte en vez de repetirla en cada fotograma clave.
+            let datos = if clave && !crate::mp4::tiene_cabecera(&datos) { self.con_cabecera(datos) } else { datos };
             Ok(Some(Paquete { t: m.GetSampleTime()?, dur: m.GetSampleDuration().unwrap_or(0), clave, datos }))
+        }
+    }
+    fn con_cabecera(&self, datos: Arc<[u8]>) -> Arc<[u8]> {
+        unsafe {
+            let Ok(t) = self.mft.GetOutputCurrentType(self.sal) else { return datos };
+            let mut cab = vec![0u8; t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).unwrap_or(0) as usize];
+            if cab.is_empty() || t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut cab, None).is_err() {
+                return datos;
+            }
+            cab.extend_from_slice(&datos);
+            cab.into()
         }
     }
     /// Atiende lo que el codificador tenga pendiente y entrega los fotogramas ya comprimidos.

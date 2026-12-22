@@ -3,8 +3,9 @@ use crate::motor::{HZ, SEG, bloquear};
 use crate::sistema::iniciar_com;
 use crate::video::{crear_gpu, crear_gestor, par};
 use eframe::egui::{ColorImage, Context};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::*;
@@ -77,12 +78,122 @@ pub fn siguiente(r: &IMFSourceReader, pista: u32) -> Result<Option<(i64, IMFSamp
     }
 }
 
-/// Lector de sonido en 48 kHz estéreo de 16 bits. `None` si el vídeo no tiene sonido.
-pub fn lector_audio(ruta: &Path) -> Option<IMFSourceReader> {
-    let r = lector(ruta, AUDIO, None, false).ok()?;
-    let t = crate::guardar::tipo_audio(&MFAudioFormat_PCM, HZ as u32 * 4).ok()?;
-    unsafe { r.SetCurrentMediaType(AUDIO, None, &t) }.ok()?;
-    Some(r)
+/// Una pista de sonido, en 48 kHz estéreo de 16 bits.
+struct Cinta {
+    r: IMFSourceReader,
+    pista: u32,
+    cola: VecDeque<i16>,
+    pos: Option<i64>, // muestra que ocupa el principio de `cola`
+    fin: bool,
+}
+impl Cinta {
+    fn abrir(ruta: &Path, pista: u32) -> Option<Self> {
+        let r = lector(ruta, pista, None, false).ok()?;
+        let t = crate::guardar::tipo_audio(&MFAudioFormat_PCM, HZ as u32 * 4).ok()?;
+        unsafe { r.SetCurrentMediaType(pista, None, &t) }.ok()?;
+        Some(Self { r, pista, cola: VecDeque::new(), pos: None, fin: false })
+    }
+    fn llenar(&mut self) -> Result<()> {
+        while !self.fin && self.cola.len() < MINIMO * 2 {
+            match siguiente(&self.r, self.pista)? {
+                Some((t, m)) => {
+                    self.pos.get_or_insert((t * HZ + SEG / 2) / SEG);
+                    con_bytes(&m, |d| self.cola.extend(d.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]))))?;
+                }
+                None => self.fin = true,
+            }
+        }
+        Ok(())
+    }
+    /// Descarta lo que haya antes de esa muestra.
+    fn hasta(&mut self, pos: i64) {
+        if let Some(p) = &mut self.pos {
+            let n = ((pos - *p).max(0) as usize * 2).min(self.cola.len());
+            self.cola.drain(..n);
+            *p += n as i64 / 2;
+        }
+    }
+}
+/// Dónde están el juego y la voz, sabiendo cuáles de las pistas son de sonido. En el archivo van vídeo,
+/// mezcla, juego, voz y mezcla, pero Windows suele darlas al revés: el sitio del vídeo dice en qué orden.
+fn juego_y_voz(sonido: &[bool]) -> Option<[u32; 2]> {
+    match sonido {
+        [false, true, true, true, true] => Some([2, 3]),
+        [true, true, true, true, false] => Some([2, 1]),
+        _ => None,
+    }
+}
+const MINIMO: usize = 1024; // muestras que se leen como poco de una vez
+
+/// Un trozo de sonido listo para usar.
+pub struct Bloque {
+    pub pos: i64, // número de su primera muestra
+    pub mezcla: Vec<i16>,
+    pub juego: Vec<i16>,
+    pub voz: Vec<i16>,
+}
+
+/// Sonido de un clip. Si lleva el juego y la voz por separado, los mezcla con el volumen que se pida.
+pub struct Sonido {
+    cintas: Vec<Cinta>, // una (todo junto) o dos (juego y voz)
+    ganancia: f32,
+}
+impl Sonido {
+    /// `None` si el vídeo no tiene sonido.
+    pub fn abrir(ruta: &Path) -> Option<Self> {
+        let cintas = if crate::mp4::separado(ruta) { Self::separadas(ruta) } else { None };
+        let cintas = cintas.or_else(|| Some(vec![Cinta::abrir(ruta, AUDIO)?]))?;
+        Some(Self { cintas, ganancia: 1.0 })
+    }
+    fn separadas(ruta: &Path) -> Option<Vec<Cinta>> {
+        let r = lector(ruta, AUDIO, None, false).ok()?;
+        let es_audio = |i: u32| Some(unsafe { r.GetNativeMediaType(i, 0).ok()?.GetMajorType().ok()? } == MFMediaType_Audio);
+        let [juego, voz] = juego_y_voz(&(0..16).map_while(es_audio).collect::<Vec<_>>())?;
+        Some(vec![Cinta::abrir(ruta, juego)?, Cinta::abrir(ruta, voz)?])
+    }
+    pub fn ir(&mut self, t: i64) -> Result<()> {
+        for c in &mut self.cintas {
+            ir_a(&c.r, t)?;
+            c.cola.clear();
+            (c.pos, c.fin) = (None, false);
+        }
+        Ok(())
+    }
+    /// Siguiente trozo, con el volumen del juego y el de la voz. `None` al llegar al final.
+    pub fn siguiente(&mut self, vol: [f32; 2]) -> Result<Option<Bloque>> {
+        for c in &mut self.cintas {
+            c.llenar()?;
+        }
+        // Al saltar, cada pista puede empezar en un punto algo distinto: se igualan.
+        let Some(pos) = self.cintas.iter().filter_map(|c| c.pos.filter(|_| !c.cola.is_empty())).max() else { return Ok(None) };
+        for c in &mut self.cintas {
+            c.hasta(pos);
+            c.llenar()?;
+        }
+        let vivas = || self.cintas.iter().filter(|c| !c.cola.is_empty());
+        let Some(n) = vivas().map(|c| c.cola.len()).min() else { return Ok(None) };
+        let sacar = |c: &mut Cinta| -> Vec<i16> {
+            let k = n.min(c.cola.len());
+            let mut v: Vec<i16> = c.cola.drain(..k).collect();
+            v.resize(n, 0); // esa pista ya se acabó: silencio
+            c.pos = Some(pos + n as i64 / 2);
+            v
+        };
+        let juego = sacar(&mut self.cintas[0]);
+        if self.cintas.len() == 1 {
+            return Ok(Some(Bloque { pos, mezcla: juego.clone(), voz: vec![0; n], juego }));
+        }
+        let voz = sacar(&mut self.cintas[1]);
+        let suma: Vec<f32> = juego.iter().zip(&voz).map(|(j, v)| (*j as f32 * vol[0] + *v as f32 * vol[1]) / 32768.0).collect();
+        // Al subir el volumen puede pasarse: se baja enseguida y se recupera despacio.
+        let pico = suma.iter().fold(0f32, |a, x| a.max(x.abs()));
+        let g0 = self.ganancia;
+        let g1 = (0.97 / pico.max(0.97)).min(g0 * 1.003).min(1.0);
+        self.ganancia = g1;
+        let rampa = |i: usize| g0 + (g1 - g0) * ((i / 2) as f32 / 64.0).min(1.0);
+        let mezcla = suma.iter().enumerate().map(|(i, x)| crate::guardar::a_i16(x * rampa(i))).collect();
+        Ok(Some(Bloque { pos, mezcla, juego, voz }))
+    }
 }
 
 pub fn con_bytes<T>(m: &IMFSample, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
@@ -100,6 +211,7 @@ struct Control {
     salir: AtomicBool,
     reproducir: AtomicBool,
     silencio: AtomicBool,
+    volumen: [AtomicU32; 2], // juego y voz (f32 en bits)
     pedida: AtomicI64, // posición a la que ir; -1 = ninguna
     pos: AtomicI64,
     fin: AtomicI64, // donde se detiene
@@ -124,6 +236,7 @@ impl Reproductor {
             salir: false.into(),
             reproducir: false.into(),
             silencio: false.into(),
+            volumen: [1f32.to_bits().into(), 1f32.to_bits().into()],
             pedida: 0.into(),
             pos: 0.into(),
             fin: i64::MAX.into(),
@@ -180,6 +293,12 @@ impl Reproductor {
     }
     pub fn silenciar(&self, s: bool) {
         self.0.silencio.store(s, Relaxed);
+    }
+    /// Volumen del juego y de la voz, si el clip los lleva por separado.
+    pub fn volumen(&self, v: [f32; 2]) {
+        for (a, v) in self.0.volumen.iter().zip(v) {
+            a.store(v.to_bits(), Relaxed);
+        }
     }
     pub fn pausar(&self) {
         if self.0.reproducir.swap(false, Relaxed) {
@@ -297,7 +416,7 @@ fn ver(c: &Control, ruta: &Path, ctx: &Context) -> Result<()> {
 
 fn sonar(c: &Control, ruta: &Path, g: u64) -> Result<()> {
     unsafe {
-        let Some(r) = lector_audio(ruta) else { return Ok(()) };
+        let Some(mut r) = Sonido::abrir(ruta) else { return Ok(()) };
         let lista: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let cliente: IAudioClient = lista.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)?;
         let fmt = WAVEFORMATEX {
@@ -315,36 +434,36 @@ fn sonar(c: &Control, ruta: &Path, g: u64) -> Result<()> {
         let total = cliente.GetBufferSize()?;
         let retraso = cliente.GetStreamLatency().unwrap_or(0);
         let (t0, cuando) = *bloquear(&c.marcha);
-        ir_a(&r, t0)?;
+        r.ir(t0)?;
 
         // Empieza por donde va la imagen ahora mismo, contando lo que tardó en prepararse.
-        let mut cola: Vec<u8> = Vec::new();
+        let mut cola: Vec<i16> = Vec::new();
         let mut usado = 0usize;
         let mut saltar = t0 + cuando.elapsed().as_nanos() as i64 / 100 + SEG / 50 + retraso;
         let mut fin = false;
         let mut empezado = false;
         while c.gen_audio.load(Relaxed) == g && !c.salir.load(Relaxed) {
             let hueco = (total - cliente.GetCurrentPadding()?) as usize;
-            while (cola.len() - usado) / 4 < hueco && !fin {
-                match siguiente(&r, AUDIO)? {
-                    Some((t, m)) => con_bytes(&m, |d| {
-                        let quitar = ((saltar - t).max(0) * HZ / SEG) as usize * 4;
-                        cola.extend(&d[quitar.min(d.len())..]);
-                        if quitar < d.len() {
+            while (cola.len() - usado) / 2 < hueco && !fin {
+                match r.siguiente([0, 1].map(|i| f32::from_bits(c.volumen[i].load(Relaxed))))? {
+                    Some(b) => {
+                        let quitar = (saltar * HZ / SEG - b.pos).max(0) as usize * 2;
+                        cola.extend(&b.mezcla[quitar.min(b.mezcla.len())..]);
+                        if quitar < b.mezcla.len() {
                             saltar = 0;
                         }
-                    })?,
+                    }
                     None => fin = true,
                 }
             }
-            let n = hueco.min((cola.len() - usado) / 4);
+            let n = hueco.min((cola.len() - usado) / 2);
             if n > 0 {
                 let p = salida.GetBuffer(n as u32)?;
-                std::ptr::copy_nonoverlapping(cola[usado..].as_ptr(), p, n * 4);
+                std::ptr::copy_nonoverlapping(cola[usado..].as_ptr() as *const u8, p, n * 4);
                 let callar = if c.silencio.load(Relaxed) { AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 } else { 0 };
                 salida.ReleaseBuffer(n as u32, callar)?;
-                usado += n * 4;
-                if usado > 1 << 18 {
+                usado += n * 2;
+                if usado > 1 << 17 {
                     cola.drain(..usado);
                     usado = 0;
                 }
@@ -357,5 +476,19 @@ fn sonar(c: &Control, ruta: &Path, g: u64) -> Result<()> {
         }
         let _ = cliente.Stop();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    #[test]
+    fn encuentra_el_juego_y_la_voz() {
+        let archivo = ["video", "mezcla", "juego", "voz", "mezcla"];
+        let al_reves: Vec<&str> = archivo.iter().rev().copied().collect();
+        for orden in [&archivo[..], &al_reves[..]] {
+            let sonido: Vec<bool> = orden.iter().map(|p| *p != "video").collect();
+            assert_eq!(super::juego_y_voz(&sonido).map(|v| v.map(|i| orden[i as usize])), Some(["juego", "voz"]));
+        }
+        assert_eq!(super::juego_y_voz(&[false, true]), None);
     }
 }
