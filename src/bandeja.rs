@@ -123,7 +123,7 @@ fn texto() -> String {
     } else if !bloquear(&e.error_video).is_empty() {
         "esperando a la pantalla".into()
     } else {
-        format!("repetición activa ({})", e.config().nombre_tecla())
+        format!("repetición activa{}", e.config().atajo_clip().tras(" · "))
     };
     format!("GTT RECORDING · {que}")
 }
@@ -158,8 +158,8 @@ unsafe fn menu(h: HWND) {
         for (id, estilo, t) in [
             (M_ABRIR, MF_STRING, "Abrir GTT RECORDING".to_string()),
             (0, MF_SEPARATOR, String::new()),
-            (M_CLIP, gris(on), format!("Guardar clip\t{}", c.nombre_tecla())),
-            (M_GRABAR, gris(on), format!("{grabar}\t{}", crate::config::nombre(c.tecla_libre))),
+            (M_CLIP, gris(on), format!("Guardar clip{}", c.atajo_clip().tras("\t"))),
+            (M_GRABAR, gris(on), format!("{grabar}{}", c.atajo_grabar().tras("\t"))),
             (M_PAUSA, gris(!libre), if on { "Pausar la repetición" } else { "Reanudar la repetición" }.to_string()),
             (0, MF_SEPARATOR, String::new()),
             (M_SALIR, MF_STRING, "Salir".to_string()),

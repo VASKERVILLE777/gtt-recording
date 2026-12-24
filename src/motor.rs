@@ -1,5 +1,5 @@
 //! Estado compartido entre los hilos y las memorias circulares («anillos») de vídeo y audio.
-use crate::config::Config;
+use crate::config::{Atajo, Config};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -77,6 +77,16 @@ pub struct Fuente {
     pub error: Mutex<String>,
 }
 
+/// Elegir un atajo pulsándolo. La ventana lo pide y lo recoge; lo lee el hilo de las teclas.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Captura {
+    #[default]
+    Nada,
+    Esperando,
+    Pulsada(Atajo), // falta que se suelte: si no, el atajo nuevo saltaría al ponerlo
+    Lista(Atajo),
+}
+
 pub struct Estado {
     pub cfg: Mutex<Config>,
     pub grabando: AtomicBool,
@@ -85,6 +95,7 @@ pub struct Estado {
     pub gen_video: AtomicU64, // cambia cuando hay que reiniciar la captura
     pub gen_audio: AtomicU64,
     pub gen_tecla: AtomicU64,
+    pub captura: Mutex<Captura>, // atajo nuevo que se está eligiendo
     pub video: Mutex<AnilloVideo>,
     pub mic: Fuente,
     pub pc: Fuente,
@@ -126,6 +137,7 @@ impl Estado {
             gen_video: AtomicU64::new(1),
             gen_audio: AtomicU64::new(1),
             gen_tecla: AtomicU64::new(1),
+            captura: Default::default(),
             video: Default::default(),
             mic: Default::default(),
             pc: Default::default(),

@@ -2,14 +2,14 @@
 use crate::actualizar::{self, Fase};
 use crate::arrastre;
 use crate::bandeja;
-use crate::config::{self, Config, DURACION_MAX, DURACION_MIN, SIN_MIC, TECLAS};
+use crate::config::{Atajo, Config, DURACION_MAX, DURACION_MIN, SIN_MIC};
 use crate::editor::Editor;
 use crate::etiquetas;
 use crate::exportar;
 use crate::galeria::{self, Clip, Lista};
 use crate::grabacion;
 use crate::guardar::{self, duracion};
-use crate::motor::{Estado, Fuente, bloquear};
+use crate::motor::{Captura, Estado, Fuente, bloquear};
 use crate::sistema::{self, Microfono, Monitor, VentanaAbierta};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontFamily, FontId, Rect, RichText, Sense, Stroke, TextureHandle, vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -151,6 +151,20 @@ struct Filtro {
     por_peso: bool,
 }
 
+/// Los dos atajos que se pueden cambiar.
+#[derive(Clone, Copy, PartialEq)]
+enum Cual {
+    Clip,
+    Grabar,
+}
+
+/// Ventanita para cambiar los atajos.
+#[derive(Default)]
+struct EditorAtajos {
+    eligiendo: Option<Cual>,       // esperando a que se pulse el nuevo
+    error: Option<(Cual, String)>, // por qué no vale el último que se pulsó
+}
+
 struct Ventana {
     est: Arc<Estado>,
     cfg: Config,
@@ -171,6 +185,7 @@ struct Ventana {
     actualizacion: actualizar::Compartido, // versión nueva en GitHub, si la hay
     filtro: Filtro,
     poner_juego: Option<(Vec<PathBuf>, String)>, // clips a los que se les está escribiendo el juego
+    atajos: Option<EditorAtajos>, // abierto con el botón «Atajos»
     escondida: bool, // cerrada: el programa sigue junto al reloj
     tapada: Option<HWND>, // recién abierta por Windows: invisible hasta que se esconda de verdad
     luego: bool,                           // se eligió «Más tarde»: no se vuelve a preguntar hasta reabrir
@@ -241,6 +256,7 @@ pub fn abrir(est: Arc<Estado>, escondido: bool) {
                 luego: false,
                 filtro: Filtro::default(),
                 poner_juego: None,
+                atajos: None,
                 escondida: false,
                 tapada,
             };
@@ -343,6 +359,7 @@ impl eframe::App for Ventana {
         }
         self.preguntar_actualizacion(ui.ctx());
         self.preguntar_inicio(ui.ctx());
+        self.cambiar_atajos(ui.ctx());
         // Se recuerda el tamaño de la ventana para abrirla igual la próxima vez.
         if let Some(r) = ui.ctx().input(|i| i.viewport().inner_rect) {
             let t = [r.width().round(), r.height().round()];
@@ -405,6 +422,7 @@ fn medidor(ui: &mut egui::Ui, f: &Fuente) {
 impl Ventana {
     fn esconder(&mut self, ctx: &egui::Context) {
         self.escondida = true;
+        self.cerrar_atajos();
         if let Some(e) = &self.editor {
             e.pausar();
         }
@@ -450,8 +468,7 @@ impl Ventana {
         if (&antes.mic, antes.grabar_pc) != (&c.mic, c.grabar_pc) {
             self.est.gen_audio.fetch_add(1, Relaxed);
         }
-        if (antes.tecla, antes.ctrl, antes.alt, antes.shift, antes.tecla_libre) != (c.tecla, c.ctrl, c.alt, c.shift, c.tecla_libre)
-        {
+        if (antes.atajo_clip(), antes.atajo_grabar()) != (c.atajo_clip(), c.atajo_grabar()) {
             self.est.gen_tecla.fetch_add(1, Relaxed);
         }
         if let Err(e) = c.guardar() {
@@ -480,7 +497,18 @@ impl Ventana {
                 ui.label(RichText::new(concat!("RECORDING  v", env!("CARGO_PKG_VERSION"))).size(10.5).color(SUAVE));
             });
             ui.add_space(14.0);
-            let ancho = (ui.available_width() - 420.0).clamp(160.0, 460.0);
+            // Un atajo largo ensancha los botones; si no caben, el atajo se deja solo en la ayuda.
+            let texto_grabar = format!("●  Grabar{}", self.cfg.atajo_grabar().tras("  "));
+            let texto_clip = format!("💾  Guardar clip{}", self.cfg.atajo_clip().tras("  "));
+            let mide = |ui: &mut egui::Ui, t: &str, tam: f32, min: f32| {
+                let w = ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), FontId::new(tam, negrita()), CREMA).size().x);
+                (w + 2.0 * ui.spacing().button_padding.x).max(min)
+            };
+            let botones = mide(ui, &texto_grabar, 15.0, 150.0) + mide(ui, &texto_clip, 16.0, 190.0);
+            let caben = botones <= 340.0 || ui.available_width() - botones - 80.0 >= 330.0;
+            let (texto_grabar, texto_clip) = if caben { (texto_grabar, texto_clip) } else { ("●  Grabar".into(), "💾  Guardar clip".into()) };
+            let botones = if caben { botones } else { 340.0 };
+            let ancho = (ui.available_width() - botones - 80.0).clamp(160.0, 460.0);
             ui.allocate_ui_with_layout(vec2(ancho, 52.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 egui::Frame::new()
                     .fill(FONDO)
@@ -513,29 +541,29 @@ impl Ventana {
                 est.cambiar_grabacion(!grabando);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let texto = if guardando { "Guardando…".into() } else { format!("💾  Guardar clip  {}", self.cfg.nombre_tecla()) };
+                let texto = if guardando { "Guardando…".into() } else { texto_clip };
                 let b = egui::Button::new(fuerte(texto, 16.0).color(TINTA))
                     .fill(AMBAR)
                     .stroke(Stroke::NONE)
                     .corner_radius(10)
                     .min_size(vec2(190.0, 44.0));
-                if ui.add_enabled(grabando && !guardando, b).clicked() {
+                let ayuda = format!("Guarda lo que acaba de pasar{}", self.cfg.atajo_clip().tras(": "));
+                if ui.add_enabled(grabando && !guardando, b).on_hover_text(ayuda).clicked() {
                     guardar::lanzar(&est);
                 }
                 // Grabación manual: el mismo botón empieza y termina.
-                let tecla = config::nombre(self.cfg.tecla_libre);
                 let b = if parando {
                     egui::Button::new(fuerte("Guardando…", 15.0).color(CREMA)).fill(Color32::from_rgb(120, 30, 45))
                 } else if libre {
                     let (s, mb) = (est.libre_segundos.load(Relaxed), est.libre_bytes.load(Relaxed) / 1_048_576);
                     egui::Button::new(fuerte(format!("■  Detener  {} · {mb} MB", duracion(s)), 15.0).color(Color32::WHITE)).fill(ROJO)
                 } else {
-                    egui::Button::new(fuerte(format!("●  Grabar  {tecla}"), 15.0).color(ROJO))
+                    egui::Button::new(fuerte(texto_grabar, 15.0).color(ROJO))
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::new(1.5, ROJO))
                 };
                 let b = b.corner_radius(10).min_size(vec2(150.0, 44.0));
-                let ayuda = format!("Grabación manual: empieza y termina con {tecla}");
+                let ayuda = format!("Grabación manual: empieza y termina{}", self.cfg.atajo_grabar().tras(" con "));
                 if ui.add_enabled(grabando && !parando, b).on_hover_text(ayuda).clicked() {
                     grabacion::alternar(&est);
                 }
@@ -543,7 +571,7 @@ impl Ventana {
         });
     }
 
-    /// Columna de iconos: clips, abrir carpeta, buscar dispositivos y Discord.
+    /// Columna de iconos: clips, abrir carpeta, buscar dispositivos, atajos y Discord.
     fn riel(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             boton_riel(ui, "🎞", "Clips", true).on_hover_text("Tus clips");
@@ -554,6 +582,14 @@ impl Ventana {
             }
             if boton_riel(ui, "🔄", "Detectar", false).on_hover_text("Buscar pantallas, ventanas y micrófonos nuevos").clicked() {
                 self.releer();
+            }
+            let b = boton_riel(ui, "⌨", "Atajos", false);
+            let fallo = [&self.est.error_tecla, &self.est.error_tecla_libre].into_iter().map(|e| bloquear(e).clone()).find(|e| !e.is_empty());
+            if fallo.is_some() {
+                ui.painter().circle_filled(b.rect.right_top() + vec2(-9.0, 10.0), 4.5, ROJO);
+            }
+            if b.on_hover_text(fallo.as_deref().unwrap_or("Cambiar las teclas de Grabar y Guardar clip")).clicked() {
+                self.atajos = Some(EditorAtajos::default());
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 ui.label(RichText::new("Discord").size(10.5).color(SUAVE));
@@ -596,8 +632,6 @@ impl Ventana {
     }
 
     fn pestana_clip(&mut self, ui: &mut egui::Ui) {
-        let est = self.est.clone();
-        let libre = est.libre_activa.load(Relaxed);
         let c = &mut self.cfg;
         titulo(ui, "Duración del clip");
         deslizador(
@@ -612,45 +646,6 @@ impl Ventana {
                 ui.selectable_value(&mut c.segundos, s, duracion(s));
             }
         });
-
-        titulo(ui, "Tecla para guardar");
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut c.ctrl, "Ctrl");
-            ui.checkbox(&mut c.alt, "Alt");
-            ui.checkbox(&mut c.shift, "Shift");
-            let n = TECLAS.iter().find(|t| t.1 == c.tecla).map_or("?", |t| t.0);
-            egui::ComboBox::from_id_salt("tecla").selected_text(n).show_ui(ui, |ui| {
-                for (n, k) in TECLAS {
-                    ui.selectable_value(&mut c.tecla, *k, *n);
-                }
-            });
-        });
-        let e = bloquear(&est.error_tecla).clone();
-        if !e.is_empty() {
-            ui.colored_label(ROJO, e);
-        }
-
-        titulo(ui, "Grabación manual");
-        let tecla = config::nombre(c.tecla_libre);
-        ui.horizontal(|ui| {
-            if libre {
-                punto(ui, ROJO);
-                let (s, mb) = (est.libre_segundos.load(Relaxed), est.libre_bytes.load(Relaxed) / 1_048_576);
-                ui.label(fuerte(format!("Grabando {} · {mb} MB", duracion(s)), 13.5));
-            } else {
-                ui.label("Tecla");
-                egui::ComboBox::from_id_salt("tecla_libre").selected_text(tecla).show_ui(ui, |ui| {
-                    for (n, k) in TECLAS {
-                        ui.selectable_value(&mut c.tecla_libre, *k, *n);
-                    }
-                });
-            }
-        });
-        let e = bloquear(&est.error_tecla_libre).clone();
-        if !e.is_empty() {
-            ui.colored_label(ROJO, e);
-        }
-        ui.label(RichText::new(format!("Pulsa {tecla} o el botón Grabar de arriba para empezar y parar.")).size(12.0).color(SUAVE));
 
         titulo(ui, "Carpeta de los clips");
         ui.label(RichText::new(c.carpeta.display().to_string()).size(12.5).color(SUAVE));
@@ -982,7 +977,9 @@ impl Ventana {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Todavía no hay clips").size(16.0).strong());
-                ui.label(RichText::new(format!("Pulsa {} y aparecerá aquí.", self.cfg.nombre_tecla())).weak());
+                let atajo = self.cfg.atajo_clip();
+                let que = if atajo == Atajo::NINGUNO { "Guardar clip".to_string() } else { atajo.to_string() };
+                ui.label(RichText::new(format!("Pulsa {que} y aparecerá aquí.")).weak());
             });
             return;
         }
@@ -1360,6 +1357,109 @@ impl Ventana {
         });
         if let Some(si) = respuesta {
             self.elegir_inicio(si);
+        }
+    }
+
+    fn cerrar_atajos(&mut self) {
+        self.atajos = None;
+        *bloquear(&self.est.captura) = Captura::Nada;
+    }
+
+    /// Ventanita del botón «Atajos»: clic en uno y se pulsa el nuevo.
+    fn cambiar_atajos(&mut self, ctx: &egui::Context) {
+        let est = self.est.clone();
+        let Some(ed) = &mut self.atajos else { return };
+        let c = &mut self.cfg;
+        let captura = *bloquear(&est.captura);
+        if let (Some(cual), Captura::Lista(a)) = (ed.eligiendo, captura) {
+            *bloquear(&est.captura) = Captura::Nada;
+            ed.eligiendo = None;
+            let a = if a == Atajo::SUPR { Atajo::NINGUNO } else { a };
+            let (otro, nombre) = match cual {
+                Cual::Clip => (c.atajo_grabar(), "Grabar"),
+                Cual::Grabar => (c.atajo_clip(), "Guardar clip"),
+            };
+            let problema = a.problema().or_else(|| (a == otro && a != Atajo::NINGUNO).then(|| format!("{a} ya es el atajo de {nombre}. Elige otro.")));
+            match (problema, cual) {
+                (Some(p), _) => ed.error = Some((cual, p)),
+                (None, Cual::Clip) => c.poner_atajo_clip(a),
+                (None, Cual::Grabar) => c.poner_atajo_grabar(a),
+            }
+        }
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // Fuera de la ventana las teclas son para otro programa: se deja de esperar.
+        if ed.eligiendo.is_some() && (escape || (captura == Captura::Esperando && !ctx.input(|i| i.focused))) {
+            ed.eligiendo = None;
+            *bloquear(&est.captura) = Captura::Nada;
+        } else if escape {
+            self.cerrar_atajos();
+            return;
+        }
+        let mut cerrar = false;
+        let r = egui::Modal::new(egui::Id::unique("atajos")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(fuerte("Atajos", 18.0).color(AMBAR));
+            ui.label(RichText::new("Haz clic en un atajo y pulsa el nuevo: una tecla sola o con Ctrl, Alt o Shift. Para dejarlo sin atajo, pulsa Suprimir.").size(12.5).color(SUAVE));
+            ui.add_space(4.0);
+            let filas = [
+                (Cual::Clip, "Guardar clip", "Guarda lo que acaba de pasar", c.atajo_clip(), &est.error_tecla),
+                (Cual::Grabar, "Grabar", "Empieza y termina la grabación", c.atajo_grabar(), &est.error_tecla_libre),
+            ];
+            for (cual, nombre, ayuda, atajo, ocupado) in filas {
+                let esperando = ed.eligiendo == Some(cual);
+                let ayuda = if esperando { "Supr para quitarlo · Esc para cancelar" } else { ayuda };
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(fuerte(nombre, 14.0));
+                        ui.label(RichText::new(ayuda).size(12.0).color(SUAVE));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let texto = if esperando { fuerte("Pulsa el atajo…", 14.0).color(AMBAR) } else { fuerte(atajo.to_string(), 14.0).color(if atajo == Atajo::NINGUNO { SUAVE } else { CREMA }) };
+                        let mut b = egui::Button::new(texto).min_size(vec2(180.0, 36.0));
+                        if esperando {
+                            b = b.fill(FONDO).stroke(Stroke::new(1.5, AMBAR));
+                        }
+                        let b = ui.add(b);
+                        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{nombre}: {atajo}")));
+                        if b.clicked() {
+                            // Sin el foco del teclado: Espacio o Intro no deben volver a pulsar el botón.
+                            b.surrender_focus();
+                            ed.error = None;
+                            ed.eligiendo = (!esperando).then_some(cual);
+                            *bloquear(&est.captura) = if esperando { Captura::Nada } else { Captura::Esperando };
+                        }
+                    });
+                });
+                let ocupado = bloquear(ocupado).clone();
+                match &ed.error {
+                    Some((de, e)) if *de == cual => {
+                        ui.colored_label(ROJO, e);
+                    }
+                    _ if !esperando && !ocupado.is_empty() => {
+                        ui.colored_label(ROJO, ocupado);
+                    }
+                    _ => {}
+                }
+                ui.add_space(4.0);
+            }
+            ui.horizontal(|ui| {
+                let (clip, grabar) = (Atajo::CLIP, Atajo::GRABAR);
+                let cambiados = (c.atajo_clip(), c.atajo_grabar()) != (clip, grabar);
+                if ui.add_enabled(cambiados, egui::Button::new(format!("Volver a {clip} y {grabar}"))).clicked() {
+                    c.poner_atajo_clip(clip);
+                    c.poner_atajo_grabar(grabar);
+                    *ed = EditorAtajos::default();
+                    *bloquear(&est.captura) = Captura::Nada;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = egui::Button::new(fuerte("Listo", 14.0).color(TINTA)).fill(AMBAR).stroke(Stroke::NONE);
+                    cerrar = ui.add(b).clicked();
+                });
+            });
+        });
+        if cerrar || r.backdrop_response.clicked() {
+            self.cerrar_atajos();
         }
     }
 

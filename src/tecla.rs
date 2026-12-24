@@ -1,6 +1,7 @@
 //! Tecla global (funciona dentro de los juegos) y el aviso que sale sobre la pantalla.
-use crate::motor::{Estado, bloquear};
-use crate::{config, grabacion, guardar, sistema};
+use crate::config::{Atajo, TECLAS};
+use crate::motor::{Captura, Estado, bloquear};
+use crate::{grabacion, guardar, sistema};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ static TEXTO: Mutex<String> = Mutex::new(String::new());
 pub fn hilo(est: Arc<Estado>) {
     unsafe {
         let aviso = crear_aviso();
-        let (mut generacion, mut visible) = (0, false);
+        let (mut generacion, mut visible, mut leyendo) = (0, false, false);
         while !est.salir.load(Relaxed) {
             let g = est.gen_tecla.load(Relaxed);
             if g != generacion {
@@ -24,24 +25,14 @@ pub fn hilo(est: Arc<Estado>) {
                 let _ = UnregisterHotKey(None, 1);
                 let _ = UnregisterHotKey(None, 2);
                 let c = est.config();
-                let mut m = MOD_NOREPEAT;
-                for (on, k) in [(c.ctrl, MOD_CONTROL), (c.alt, MOD_ALT), (c.shift, MOD_SHIFT)] {
-                    if on {
-                        m |= k;
-                    }
-                }
-                *bloquear(&est.error_tecla) = match RegisterHotKey(None, 1, m, c.tecla) {
-                    Ok(()) => String::new(),
-                    Err(_) => format!("Otro programa ya usa {}. Elige otra tecla.", c.nombre_tecla()),
-                };
-                *bloquear(&est.error_tecla_libre) = match RegisterHotKey(None, 2, MOD_NOREPEAT, c.tecla_libre) {
-                    Ok(()) => String::new(),
-                    Err(_) => format!("{} ya está en uso. Elige otra tecla.", config::nombre(c.tecla_libre)),
-                };
+                *bloquear(&est.error_tecla) = registrar(1, c.atajo_clip());
+                *bloquear(&est.error_tecla_libre) = registrar(2, c.atajo_grabar());
             }
+            // Mientras se elige un atajo, los de ahora no hacen nada.
+            let eligiendo = capturar(&est, &mut leyendo);
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_HOTKEY {
+                if msg.message == WM_HOTKEY && !eligiendo {
                     match msg.wParam.0 {
                         1 => guardar::lanzar(&est),
                         _ => grabacion::alternar(&est),
@@ -75,6 +66,57 @@ pub fn hilo(est: Arc<Estado>) {
         }
         let _ = UnregisterHotKey(None, 1);
         let _ = UnregisterHotKey(None, 2);
+    }
+}
+
+/// Registra un atajo en Windows. Devuelve el aviso para la ventana, vacío si va bien.
+fn registrar(id: i32, a: Atajo) -> String {
+    if a == Atajo::NINGUNO {
+        return String::new();
+    }
+    let mut m = MOD_NOREPEAT;
+    for (on, k) in [(a.ctrl, MOD_CONTROL), (a.alt, MOD_ALT), (a.shift, MOD_SHIFT)] {
+        if on {
+            m |= k;
+        }
+    }
+    match unsafe { RegisterHotKey(None, id, m, a.tecla) } {
+        Ok(()) => String::new(),
+        Err(_) => format!("Otro programa ya usa {a}. Elige otro atajo."),
+    }
+}
+
+/// Lee el atajo que se está eligiendo en la ventana. Devuelve si se está eligiendo.
+fn capturar(est: &Estado, leyendo: &mut bool) -> bool {
+    let estado = |k: u32| unsafe { GetAsyncKeyState(k as i32) };
+    let pulsada = |k: VIRTUAL_KEY| estado(k.0 as u32) < 0;
+    let mut c = bloquear(&est.captura);
+    match *c {
+        Captura::Esperando => {
+            // Se consultan todas, porque Windows recuerda las pulsadas desde la última consulta:
+            // la primera vuelta solo sirve para olvidar las de antes.
+            let mut nueva = None;
+            for (_, k) in TECLAS {
+                if estado(*k) != 0 {
+                    nueva = Some(*k);
+                }
+            }
+            if let Some(tecla) = nueva.filter(|_| *leyendo) {
+                *c = Captura::Pulsada(Atajo { tecla, ctrl: pulsada(VK_CONTROL), alt: pulsada(VK_MENU), shift: pulsada(VK_SHIFT) });
+            }
+            *leyendo = true;
+            true
+        }
+        Captura::Pulsada(a) => {
+            if estado(a.tecla) >= 0 {
+                *c = Captura::Lista(a);
+            }
+            true
+        }
+        _ => {
+            *leyendo = false;
+            false
+        }
     }
 }
 

@@ -8,6 +8,7 @@ Programa para Windows que graba tus mejores momentos mientras juegas. Hecho en R
 
 - **Clips al instante (F9):** guarda lo que acaba de pasar, desde 10 segundos hasta los últimos 10 minutos.
 - **Grabación manual (F10):** empiezas y paras cuando quieras. Se escribe directamente en el disco y resiste un apagón: si el PC se apaga de golpe, al volver a abrir GTT la grabación se recupera (se pierden como mucho los últimos segundos).
+- **Atajos a tu gusto:** cambia las teclas de guardar clip y de grabar con el botón **Atajos**: una tecla sola o con Ctrl, Alt o Shift. Con Suprimir se quedan sin atajo.
 - **Tu voz y el sonido del PC**, cada uno con su volumen. El vídeo lleva la mezcla, para que se oiga en cualquier reproductor, y además la voz y el juego por separado, para ajustarlos en el editor.
 - **Siempre listo:** puede iniciarse con Windows y quedarse junto al reloj con la repetición activa. Al cerrar la ventana sigue ahí; para cerrarlo del todo, clic derecho en el icono y **Salir**.
 - **Hasta 60 FPS**, comprimiendo el vídeo con la tarjeta gráfica.
